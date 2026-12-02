@@ -4,8 +4,9 @@ namespace Tests\Feature;
 
 use App\Models\AuditLog;
 use App\Models\LoginLog;
+use App\Models\Role;
 use App\Models\User;
-use Database\Seeders\HrisInitialSeeder;
+use App\Models\UserRole;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\RateLimiter;
@@ -17,10 +18,31 @@ class AuthAndSecurityTest extends TestCase
 {
     use DatabaseTransactions;
 
+    private const TEST_EMAIL = 'security-test-admin@hris.local';
+    private const TEST_INITIAL_PASSWORD = 'InitTemp#Password2026!';
+
     protected function setUp(): void
     {
         parent::setUp();
-        RateLimiter::clear('login:'.sha1(HrisInitialSeeder::DEFAULT_ADMIN_EMAIL.'|127.0.0.1'));
+        RateLimiter::clear('login:'.sha1(self::TEST_EMAIL.'|127.0.0.1'));
+    }
+
+    private function createTestSuperAdmin(bool $mustChangePassword = true): User
+    {
+        $user = User::query()->create([
+            'email' => self::TEST_EMAIL,
+            'password_hash' => Hash::make(self::TEST_INITIAL_PASSWORD),
+            'status' => User::STATUS_ACTIVE,
+            'must_change_password' => $mustChangePassword,
+        ]);
+
+        $superAdminRoleId = Role::query()->where('code', 'SUPER_ADMIN')->value('id');
+        UserRole::query()->create([
+            'user_id' => $user->id,
+            'role_id' => $superAdminRoleId,
+        ]);
+
+        return $user;
     }
 
     public function test_guest_is_redirected_to_login_with_security_headers(): void
@@ -42,10 +64,12 @@ class AuthAndSecurityTest extends TestCase
 
     public function test_super_admin_forced_password_change_and_dashboard_access(): void
     {
-        // Step 1: Login with seeded Super Admin (must_change_password = 1)
+        $admin = $this->createTestSuperAdmin(mustChangePassword: true);
+
+        // Step 1: Login with must_change_password = 1
         $loginResponse = $this->post('/login', [
-            'email' => HrisInitialSeeder::DEFAULT_ADMIN_EMAIL,
-            'password' => HrisInitialSeeder::DEFAULT_ADMIN_PASSWORD,
+            'email' => self::TEST_EMAIL,
+            'password' => self::TEST_INITIAL_PASSWORD,
         ]);
 
         $loginResponse->assertRedirect('/password/change');
@@ -57,14 +81,14 @@ class AuthAndSecurityTest extends TestCase
         // Step 3: Change password to strong Argon2id password
         $newPassword = 'StrongHRIS#Password2026!';
         $changeResponse = $this->put('/password/change', [
-            'current_password' => HrisInitialSeeder::DEFAULT_ADMIN_PASSWORD,
+            'current_password' => self::TEST_INITIAL_PASSWORD,
             'password' => $newPassword,
             'password_confirmation' => $newPassword,
         ]);
 
         $changeResponse->assertRedirect('/dashboard');
 
-        $admin = User::query()->where('email', HrisInitialSeeder::DEFAULT_ADMIN_EMAIL)->firstOrFail();
+        $admin->refresh();
         $this->assertFalse($admin->must_change_password);
         $this->assertTrue(Hash::check($newPassword, $admin->password_hash));
         $this->assertStringStartsWith('$argon2id$', $admin->password_hash);
@@ -96,19 +120,20 @@ class AuthAndSecurityTest extends TestCase
 
     public function test_login_rate_limiting_blocks_after_max_attempts(): void
     {
+        $this->createTestSuperAdmin(mustChangePassword: false);
         $max = (int) config('hris.security.max_login_attempts', 5);
 
         for ($i = 0; $i < $max; $i++) {
             $this->post('/login', [
-                'email' => HrisInitialSeeder::DEFAULT_ADMIN_EMAIL,
+                'email' => self::TEST_EMAIL,
                 'password' => 'WrongPassword123!',
             ])->assertSessionHasErrors('email');
         }
 
         // Next attempt must be throttled
         $response = $this->post('/login', [
-            'email' => HrisInitialSeeder::DEFAULT_ADMIN_EMAIL,
-            'password' => HrisInitialSeeder::DEFAULT_ADMIN_PASSWORD,
+            'email' => self::TEST_EMAIL,
+            'password' => self::TEST_INITIAL_PASSWORD,
         ]);
 
         $response->assertSessionHasErrors('email');
@@ -116,7 +141,7 @@ class AuthAndSecurityTest extends TestCase
 
         $this->assertTrue(
             LoginLog::query()
-                ->where('email_attempted', HrisInitialSeeder::DEFAULT_ADMIN_EMAIL)
+                ->where('email_attempted', self::TEST_EMAIL)
                 ->where('event_type', 'login_throttled')
                 ->exists()
         );
@@ -124,9 +149,7 @@ class AuthAndSecurityTest extends TestCase
 
     public function test_suspended_user_session_is_immediately_revoked(): void
     {
-        $admin = User::query()->where('email', HrisInitialSeeder::DEFAULT_ADMIN_EMAIL)->firstOrFail();
-        $admin->must_change_password = false;
-        $admin->save();
+        $admin = $this->createTestSuperAdmin(mustChangePassword: false);
 
         $this->actingAs($admin);
         $this->get('/dashboard')->assertOk();

@@ -60,4 +60,19 @@ class Company extends Model
     {
         return $this->hasMany(Branch::class, 'company_id');
     }
+
+    public function departments(): HasMany
+    {
+        return $this->hasMany(Department::class, 'company_id');
+    }
+
+    public function jobLevels(): HasMany
+    {
+        return $this->hasMany(JobLevel::class, 'company_id');
+    }
+
+    public function positions(): HasMany
+    {
+        return $this->hasMany(Position::class, 'company_id');
+    }
 }
