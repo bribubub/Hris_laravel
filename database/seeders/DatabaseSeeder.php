@@ -11,6 +11,11 @@ class DatabaseSeeder extends Seeder
         $this->call([
             MasterReferenceSeeder::class,
             HrisInitialSeeder::class,
+            ModuleSixToEightSeeder::class,
+            ModuleNinePayrollSeeder::class,
+            ModuleTenOperationsSeeder::class,
+            ModuleElevenPerformanceSeeder::class,
+            ModuleTwelveSystemSeeder::class,
         ]);
     }
 }

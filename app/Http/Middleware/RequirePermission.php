@@ -12,7 +12,16 @@ class RequirePermission
     {
         $user = $request->user();
 
-        if ($user === null || ! $user->hasPermission($permission)) {
+        if ($user === null) {
+            abort(403, 'Anda tidak memiliki izin untuk mengakses fitur ini.');
+        }
+
+        $allowed = collect(explode('|', $permission))
+            ->map(fn (string $code) => trim($code))
+            ->filter()
+            ->contains(fn (string $code) => $user->hasPermission($code));
+
+        if (! $allowed) {
             abort(403, 'Anda tidak memiliki izin untuk mengakses fitur ini.');
         }
 

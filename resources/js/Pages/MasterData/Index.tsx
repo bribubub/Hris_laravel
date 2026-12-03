@@ -1,7 +1,8 @@
-import { Head, router, useForm } from '@inertiajs/react';
-import { BookOpen, Building, FileText, Landmark, MapPin, Package, Plus, Search } from 'lucide-react';
+import { Head, router, useForm, usePage } from '@inertiajs/react';
+import { Building, Plus, Search } from 'lucide-react';
 import { type FormEvent, useMemo, useState } from 'react';
 import AppLayout from '@/Layouts/AppLayout';
+import { getTabFromUrl } from '@/lib/urlTab';
 
 interface LookupItem {
     id: number;
@@ -93,6 +94,16 @@ interface MasterDataProps {
 
 type TabKey = 'lookup' | 'regions' | 'banks' | 'documents' | 'hr_types';
 
+const MASTER_TABS: readonly TabKey[] = ['lookup', 'regions', 'banks', 'documents', 'hr_types'];
+
+const MASTER_TAB_LABELS: Record<TabKey, string> = {
+    lookup: 'Lookup Values',
+    regions: 'Wilayah RI',
+    banks: 'Master Bank',
+    documents: 'Jenis Dokumen',
+    hr_types: 'Terminasi, Aset & Request',
+};
+
 export default function MasterDataIndex({
     canManage,
     categories,
@@ -105,7 +116,8 @@ export default function MasterDataIndex({
     assetCategories,
     requestTypes,
 }: MasterDataProps) {
-    const [tab, setTab] = useState<TabKey>('lookup');
+    const page = usePage();
+    const tab = getTabFromUrl<TabKey>(page.url, MASTER_TABS, 'lookup');
     const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
     const [search, setSearch] = useState('');
     const [selectedProvinceId, setSelectedProvinceId] = useState<string>('ALL');
@@ -212,54 +224,9 @@ export default function MasterDataIndex({
         });
     };
 
-    const tabs: { key: TabKey; label: string; count: number; icon: typeof BookOpen }[] = [
-        { key: 'lookup', label: 'Lookup Values', count: lookupValues.length, icon: BookOpen },
-        { key: 'regions', label: 'Wilayah RI', count: provinces.length + cities.length, icon: MapPin },
-        { key: 'banks', label: 'Master Bank', count: banks.length, icon: Landmark },
-        { key: 'documents', label: 'Jenis Dokumen', count: documentTypes.length, icon: FileText },
-        {
-            key: 'hr_types',
-            label: 'Terminasi, Aset & Request',
-            count: terminationTypes.length + assetCategories.length + requestTypes.length,
-            icon: Package,
-        },
-    ];
-
     return (
-        <AppLayout title="Master Referensi (Modul 1)">
-            <Head title="Master Referensi" />
-
-            {/* Tabs */}
-            <div className="mb-6 flex flex-wrap gap-2">
-                {tabs.map((item) => {
-                    const Icon = item.icon;
-                    const active = tab === item.key;
-                    return (
-                        <button
-                            key={item.key}
-                            type="button"
-                            onClick={() => setTab(item.key)}
-                            className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
-                                active
-                                    ? 'border-slate-900 bg-slate-900 text-white'
-                                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                            }`}
-                        >
-                            <Icon className="h-3.5 w-3.5" />
-                            {item.label}
-                            <span
-                                className={`rounded-md px-1.5 py-0.5 text-[10px] ${
-                                    active
-                                        ? 'bg-white/20 text-white'
-                                        : 'bg-slate-100 text-slate-600'
-                                }`}
-                            >
-                                {item.count}
-                            </span>
-                        </button>
-                    );
-                })}
-            </div>
+        <AppLayout title="Master Referensi" subtitle={MASTER_TAB_LABELS[tab]}>
+            <Head title={`Master Referensi - ${MASTER_TAB_LABELS[tab]}`} />
 
             {/* TAB 1: LOOKUP VALUES */}
             {tab === 'lookup' && (

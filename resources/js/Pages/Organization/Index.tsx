@@ -1,4 +1,4 @@
-import { Head, router, useForm } from '@inertiajs/react';
+import { Head, router, useForm, usePage } from '@inertiajs/react';
 import {
     Briefcase,
     Building2,
@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { type FormEvent, useMemo, useState } from 'react';
 import AppLayout from '@/Layouts/AppLayout';
+import { getTabFromUrl } from '@/lib/urlTab';
 
 interface CompanyItem {
     id: number;
@@ -118,6 +119,16 @@ interface OrganizationProps {
 
 type OrgTab = 'companies' | 'branches' | 'locations' | 'departments' | 'positions';
 
+const ORG_TABS: readonly OrgTab[] = ['companies', 'branches', 'locations', 'departments', 'positions'];
+
+const ORG_TAB_LABELS: Record<OrgTab, string> = {
+    companies: 'Perusahaan',
+    branches: 'Cabang',
+    locations: 'Lokasi GPS',
+    departments: 'Departemen',
+    positions: 'Level & Jabatan',
+};
+
 export default function OrganizationIndex({
     canManage,
     canViewPii,
@@ -131,7 +142,8 @@ export default function OrganizationIndex({
     positions,
     cities,
 }: OrganizationProps) {
-    const [tab, setTab] = useState<OrgTab>('companies');
+    const page = usePage();
+    const tab = getTabFromUrl<OrgTab>(page.url, ORG_TABS, 'companies');
     const [revealedNpwps, setRevealedNpwps] = useState<Record<string, string>>({});
 
     const defaultCompanyId = companies[0]?.id ? String(companies[0].id) : '';
@@ -275,53 +287,9 @@ export default function OrganizationIndex({
         });
     };
 
-    const tabs: { key: OrgTab; label: string; count: number; icon: typeof Building2 }[] = [
-        { key: 'companies', label: 'Perusahaan', count: companies.length, icon: Building2 },
-        { key: 'branches', label: 'Cabang', count: branches.length, icon: MapPin },
-        { key: 'locations', label: 'Lokasi GPS', count: officeLocations.length, icon: Navigation },
-        { key: 'departments', label: 'Departemen', count: departments.length, icon: GitBranch },
-        {
-            key: 'positions',
-            label: 'Level & Jabatan',
-            count: jobLevels.length + positions.length,
-            icon: Briefcase,
-        },
-    ];
-
     return (
-        <AppLayout title="Organisasi (Modul 3)">
-            <Head title="Organisasi" />
-
-            <div className="mb-6 flex flex-wrap gap-2">
-                {tabs.map((item) => {
-                    const Icon = item.icon;
-                    const active = tab === item.key;
-                    return (
-                        <button
-                            key={item.key}
-                            type="button"
-                            onClick={() => setTab(item.key)}
-                            className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
-                                active
-                                    ? 'border-slate-900 bg-slate-900 text-white'
-                                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                            }`}
-                        >
-                            <Icon className="h-3.5 w-3.5" />
-                            {item.label}
-                            <span
-                                className={`rounded-md px-1.5 py-0.5 text-[10px] ${
-                                    active
-                                        ? 'bg-white/20 text-white'
-                                        : 'bg-slate-100 text-slate-600'
-                                }`}
-                            >
-                                {item.count}
-                            </span>
-                        </button>
-                    );
-                })}
-            </div>
+        <AppLayout title="Organisasi" subtitle={ORG_TAB_LABELS[tab]}>
+            <Head title={`Organisasi - ${ORG_TAB_LABELS[tab]}`} />
 
             {/* COMPANIES */}
             {tab === 'companies' && (

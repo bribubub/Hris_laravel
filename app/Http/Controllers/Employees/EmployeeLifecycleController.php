@@ -12,6 +12,7 @@ use App\Models\EmployeeAssignment;
 use App\Models\EmploymentPeriod;
 use App\Models\LookupValue;
 use App\Models\Position;
+use App\Models\Termination;
 use App\Models\User;
 use App\Services\Security\SecurityLogger;
 use App\Services\Storage\PrivateFileService;
@@ -79,6 +80,18 @@ class EmployeeLifecycleController extends Controller
             ->orderByDesc('termination_date')
             ->first();
 
+        // Enforce rehire eligibility recorded during offboarding
+        $ineligibleTermination = Termination::query()
+            ->whereIn('employment_period_id', $employee->employmentPeriods()->pluck('id'))
+            ->where('is_eligible_for_rehire', false)
+            ->exists();
+
+        if ($ineligibleTermination) {
+            throw ValidationException::withMessages([
+                'company_id' => 'Karyawan ini tercatat tidak memenuhi syarat Rehire (is_eligible_for_rehire = false) pada riwayat terminasi sebelumnya.',
+            ]);
+        }
+
         $newPeriod = DB::transaction(function () use ($employee, $validated, $companyId, $previousPeriod): EmploymentPeriod {
             $period = EmploymentPeriod::query()->create([
                 'company_id' => $companyId,
@@ -103,10 +116,11 @@ class EmployeeLifecycleController extends Controller
                 'assignment_reason' => $previousPeriod ? 'Rehire (Bergabung Kembali)' : 'Penempatan Multi-Company',
             ]);
 
-            // Re-activate linked user account if it was previously inactive
+            // Re-activate linked user account if it was previously inactive, forcing immediate password rotation
             $linkedUser = $employee->user;
             if ($linkedUser && $linkedUser->status === User::STATUS_INACTIVE) {
                 $linkedUser->status = User::STATUS_ACTIVE;
+                $linkedUser->must_change_password = true;
                 $linkedUser->save();
             }
 
@@ -171,10 +185,22 @@ class EmployeeLifecycleController extends Controller
                 ->exists();
 
             if (! $stillActive) {
-                User::query()
+                $userIds = User::query()
                     ->where('employee_id', $period->employee_id)
                     ->where('status', User::STATUS_ACTIVE)
-                    ->update(['status' => User::STATUS_INACTIVE]);
+                    ->pluck('id');
+
+                if ($userIds->isNotEmpty()) {
+                    User::query()
+                        ->whereIn('id', $userIds)
+                        ->update(['status' => User::STATUS_INACTIVE]);
+
+                    if (config('session.driver') === 'database') {
+                        DB::table(config('session.table', 'sessions'))
+                            ->whereIn('user_id', $userIds)
+                            ->delete();
+                    }
+                }
             }
         });
 

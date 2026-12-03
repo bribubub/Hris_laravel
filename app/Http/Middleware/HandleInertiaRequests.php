@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Models\Notification;
 use Illuminate\Http\Request;
 use Inertia\Middleware;
 
@@ -36,6 +37,10 @@ class HandleInertiaRequests extends Middleware
                     'employee_name' => $user->employee?->full_name,
                     'roles' => $user->roleCodes(),
                     'permissions' => $user->permissionCodes(),
+                    'unread_notifications' => Notification::query()
+                        ->where('user_id', $user->id)
+                        ->whereNull('read_at')
+                        ->count(),
                 ] : null,
             ],
             'flash' => [

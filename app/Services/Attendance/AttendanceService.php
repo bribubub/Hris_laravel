@@ -218,8 +218,11 @@ final class AttendanceService
     /**
      * Synchronize automatic anomaly flags (LATE, EARLY_OUT, OUT_OF_RADIUS) on an attendance record.
      */
-    public function syncAnomalyFlags(Attendance $attendance, string $attendanceTypeCode): void
-    {
+    public function syncAnomalyFlags(
+        Attendance $attendance,
+        string $attendanceTypeCode,
+        bool $isAuthorizedRemote = false
+    ): void {
         if ($attendance->late_minutes > 0) {
             $this->upsertOpenFlag(
                 $attendance,
@@ -238,7 +241,11 @@ final class AttendanceService
             );
         }
 
-        if ($attendanceTypeCode === 'OFFICE' && ($attendance->is_offsite_in || $attendance->is_offsite_out)) {
+        $shouldFlagOutOfRadius = ($attendance->is_offsite_in || $attendance->is_offsite_out)
+            && ! $isAuthorizedRemote
+            && $attendanceTypeCode !== 'OFFSITE';
+
+        if ($shouldFlagOutOfRadius) {
             $distText = [];
             if ($attendance->is_offsite_in) {
                 $distText[] = 'Masuk: '.($attendance->distance_in_meters !== null ? "{$attendance->distance_in_meters}m" : 'di luar radius');
@@ -246,11 +253,16 @@ final class AttendanceService
             if ($attendance->is_offsite_out) {
                 $distText[] = 'Pulang: '.($attendance->distance_out_meters !== null ? "{$attendance->distance_out_meters}m" : 'di luar radius');
             }
+            $reasonPrefix = $attendanceTypeCode === 'WFH'
+                ? 'WFH tanpa pengajuan disetujui / di luar radius geofence kantor'
+                : ($attendanceTypeCode === 'BUSINESS_TRIP'
+                    ? 'Perjalanan dinas tanpa penugasan aktif / di luar radius geofence kantor'
+                    : 'Di luar radius geofence kantor');
             $this->upsertOpenFlag(
                 $attendance,
                 AttendanceFlag::FLAG_OUT_OF_RADIUS,
                 'warning',
-                'Di luar radius geofence kantor ('.implode(', ', $distText).')'
+                $reasonPrefix.' ('.implode(', ', $distText).')'
             );
         }
     }

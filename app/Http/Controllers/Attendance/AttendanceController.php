@@ -7,6 +7,7 @@ use App\Models\Attendance;
 use App\Models\AttendanceAdjustment;
 use App\Models\AttendanceFlag;
 use App\Models\Branch;
+use App\Models\BusinessTrip;
 use App\Models\Company;
 use App\Models\EmployeeShift;
 use App\Models\EmploymentPeriod;
@@ -14,6 +15,7 @@ use App\Models\Holiday;
 use App\Models\LookupValue;
 use App\Models\Shift;
 use App\Models\ShiftRoster;
+use App\Models\WfhRequest;
 use App\Models\WorkSystem;
 use App\Services\Attendance\AttendanceService;
 use App\Services\Security\SecurityLogger;
@@ -220,7 +222,13 @@ class AttendanceController extends Controller
 
         $validated = $request->validate([
             'employment_period_id' => ['nullable', 'integer', 'exists:employment_periods,id'],
-            'attendance_type_id' => ['required', 'integer', 'exists:lookup_values,id'],
+            'attendance_type_id' => [
+                'required',
+                'integer',
+                Rule::exists('lookup_values', 'id')
+                    ->where('category', 'attendance_type')
+                    ->where('is_active', true),
+            ],
             'latitude' => ['required', 'numeric', 'between:-90,90'],
             'longitude' => ['required', 'numeric', 'between:-180,180'],
             'selfie' => ['nullable', 'file', 'mimes:jpg,jpeg,png,webp', 'max:4096'],
@@ -303,13 +311,17 @@ class AttendanceController extends Controller
             clockOutUtc: null,
         );
 
-        $approvalStatus = ($attType->code === 'OFFICE' && $isOffsite) || $attType->code === 'OFFSITE'
-            ? Attendance::STATUS_PENDING
-            : Attendance::STATUS_AUTO_APPROVED;
+        $isAuthorizedRemote = $this->hasAuthorizedRemoteWork($period, $attType->code, $workDate);
+
+        $approvalStatus = match (true) {
+            $attType->code === 'OFFSITE' => Attendance::STATUS_PENDING,
+            $isOffsite && ! $isAuthorizedRemote => Attendance::STATUS_PENDING,
+            default => Attendance::STATUS_AUTO_APPROVED,
+        };
 
         $attendance = DB::transaction(function () use (
             $period, $workDate, $shift, $attType, $utcNow, $validated,
-            $gpsMatch, $selfieFileId, $isOffsite, $metrics, $approvalStatus
+            $gpsMatch, $selfieFileId, $isOffsite, $metrics, $approvalStatus, $isAuthorizedRemote
         ): Attendance {
             $row = Attendance::query()->create([
                 'employment_period_id' => $period->id,
@@ -330,7 +342,7 @@ class AttendanceController extends Controller
                 'notes' => ! empty($validated['notes']) ? trim($validated['notes']) : null,
             ]);
 
-            $this->attendanceService->syncAnomalyFlags($row, $attType->code);
+            $this->attendanceService->syncAnomalyFlags($row, $attType->code, $isAuthorizedRemote);
 
             return $row;
         });
@@ -412,7 +424,14 @@ class AttendanceController extends Controller
             clockOutUtc: $utcNow,
         );
 
-        DB::transaction(function () use ($attendance, $utcNow, $validated, $gpsMatch, $selfieOutId, $isOffsiteOut, $metrics): void {
+        $attTypeCode = $attendance->attendanceType?->code ?? 'OFFICE';
+        $isAuthorizedRemote = $this->hasAuthorizedRemoteWork(
+            $period,
+            $attTypeCode,
+            $attendance->work_date->toDateString()
+        );
+
+        DB::transaction(function () use ($attendance, $utcNow, $validated, $gpsMatch, $selfieOutId, $isOffsiteOut, $metrics, $attTypeCode, $isAuthorizedRemote): void {
             $attendance->fill([
                 'clock_out_at' => $utcNow,
                 'clock_out_lat' => round((float) $validated['latitude'], 7),
@@ -424,12 +443,12 @@ class AttendanceController extends Controller
                 'early_out_minutes' => $metrics['early_out_minutes'],
                 'worked_minutes' => $metrics['worked_minutes'],
             ]);
-            if ($attendance->attendanceType?->code === 'OFFICE' && $isOffsiteOut) {
+            if ($isOffsiteOut && ! $isAuthorizedRemote) {
                 $attendance->approval_status = Attendance::STATUS_PENDING;
             }
             $attendance->save();
 
-            $this->attendanceService->syncAnomalyFlags($attendance, $attendance->attendanceType?->code ?? 'OFFICE');
+            $this->attendanceService->syncAnomalyFlags($attendance, $attTypeCode, $isAuthorizedRemote);
         });
 
         $this->securityLogger->logAudit(
@@ -606,5 +625,42 @@ class AttendanceController extends Controller
         }
 
         return $period;
+    }
+
+    /**
+     * Only exempt off-site attendance from geofence approval/OUT_OF_RADIUS flags
+     * when the employee holds an approved WFH request or active Business Trip on that workDate.
+     */
+    private function hasAuthorizedRemoteWork(EmploymentPeriod $period, string $attendanceTypeCode, string $workDate): bool
+    {
+        if ($attendanceTypeCode === 'WFH') {
+            $approvedStatusId = LookupValue::query()
+                ->where('category', 'request_status')
+                ->where('code', 'APPROVED')
+                ->value('id');
+
+            if (! $approvedStatusId) {
+                return false;
+            }
+
+            return WfhRequest::query()
+                ->join('requests', 'requests.id', '=', 'wfh_requests.request_id')
+                ->where('requests.employment_period_id', $period->id)
+                ->where('requests.status_id', $approvedStatusId)
+                ->whereDate('wfh_requests.start_date', '<=', $workDate)
+                ->whereDate('wfh_requests.end_date', '>=', $workDate)
+                ->exists();
+        }
+
+        if ($attendanceTypeCode === 'BUSINESS_TRIP') {
+            return BusinessTrip::query()
+                ->where('employment_period_id', $period->id)
+                ->where('status', '!=', 'cancelled')
+                ->whereDate('start_date', '<=', $workDate)
+                ->whereDate('end_date', '>=', $workDate)
+                ->exists();
+        }
+
+        return false;
     }
 }

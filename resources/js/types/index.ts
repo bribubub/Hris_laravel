@@ -7,6 +7,7 @@ export interface AuthUser {
     employee_name: string | null;
     roles: string[];
     permissions: string[];
+    unread_notifications?: number;
 }
 
 export interface FlashMessages {

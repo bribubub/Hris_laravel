@@ -6,6 +6,8 @@ use App\Http\Controllers\Controller;
 use App\Services\Security\SecurityLogger;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rules\Password;
 use Illuminate\Validation\ValidationException;
@@ -54,8 +56,22 @@ class PasswordChangeController extends Controller
         $user->must_change_password = false;
         $user->save();
 
-        // Rotate session ID after credential change
+        // Rotate session ID and refresh password hash in current session so VerifySessionPasswordHash
+        // immediately invalidates all other active sessions on any driver (file or database).
         $request->session()->regenerate();
+        $driver = Auth::getDefaultDriver();
+        $request->session()->put([
+            'password_hash_user_id_'.$driver => $user->getAuthIdentifier(),
+            'password_hash_'.$driver => $user->password_hash,
+        ]);
+
+        // Also purge other database sessions immediately when using the database session driver
+        if (config('session.driver') === 'database') {
+            DB::table(config('session.table', 'sessions'))
+                ->where('user_id', $user->id)
+                ->where('id', '!=', $request->session()->getId())
+                ->delete();
+        }
 
         $this->securityLogger->logLogin(
             emailAttempted: $user->email,

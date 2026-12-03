@@ -1,7 +1,8 @@
-import { Head, router, useForm } from '@inertiajs/react';
+import { Head, router, useForm, usePage } from '@inertiajs/react';
 import { Plus, Shield, ShieldCheck, UserPlus, Users, X } from 'lucide-react';
 import { type FormEvent, useMemo, useState } from 'react';
 import AppLayout from '@/Layouts/AppLayout';
+import { getTabFromUrl } from '@/lib/urlTab';
 
 interface RoleAssignment {
     id: number;
@@ -72,7 +73,8 @@ export default function AccessControlIndex({
     companies,
     branches,
 }: AccessControlProps) {
-    const [tab, setTab] = useState<'users' | 'roles'>('users');
+    const page = usePage();
+    const tab = getTabFromUrl<'users' | 'roles'>(page.url, ['users', 'roles'], 'users');
     const [selectedRoleId, setSelectedRoleId] = useState<number>(roles[0]?.id ?? 0);
     const [assigningUserPublicId, setAssigningUserPublicId] = useState<string | null>(null);
 
@@ -172,36 +174,12 @@ export default function AccessControlIndex({
         );
     };
 
-    return (
-        <AppLayout title="Akses & RBAC (Modul 2)">
-            <Head title="Akses & RBAC" />
+    const tabSubtitle =
+        tab === 'roles' ? 'Role & Matriks Permission' : 'Akun User & Scope';
 
-            <div className="mb-6 flex gap-2">
-                <button
-                    type="button"
-                    onClick={() => setTab('users')}
-                    className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2 text-xs font-medium transition ${
-                        tab === 'users'
-                            ? 'border-slate-900 bg-slate-900 text-white'
-                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                    }`}
-                >
-                    <Users className="h-3.5 w-3.5" />
-                    Akun User & Scope ({users.length})
-                </button>
-                <button
-                    type="button"
-                    onClick={() => setTab('roles')}
-                    className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2 text-xs font-medium transition ${
-                        tab === 'roles'
-                            ? 'border-slate-900 bg-slate-900 text-white'
-                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                    }`}
-                >
-                    <Shield className="h-3.5 w-3.5" />
-                    Role & Matriks Permission ({roles.length})
-                </button>
-            </div>
+    return (
+        <AppLayout title="Akses & RBAC" subtitle={tabSubtitle}>
+            <Head title={`Akses & RBAC - ${tabSubtitle}`} />
 
             {tab === 'users' && (
                 <div className="space-y-6">

@@ -1,4 +1,4 @@
-import { Head, router, useForm } from '@inertiajs/react';
+import { Head, router, useForm, usePage } from '@inertiajs/react';
 import {
     AlertTriangle,
     Calendar,
@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
 import AppLayout from '@/Layouts/AppLayout';
+import { getTabFromUrl } from '@/lib/urlTab';
 
 interface AttendanceFlagItem {
     id: number;
@@ -145,6 +146,14 @@ interface AttendanceProps {
 
 type AttTab = 'clock' | 'shifts' | 'emp_shifts' | 'rosters' | 'holidays';
 
+const ATT_TAB_LABELS: Record<AttTab, string> = {
+    clock: 'Absensi Web & Rekap',
+    shifts: 'Pola Kerja & Shift',
+    emp_shifts: 'Shift Karyawan',
+    rosters: 'Roster Harian',
+    holidays: 'Hari Libur',
+};
+
 const approvalColors: Record<string, string> = {
     auto_approved: 'bg-emerald-50 text-emerald-700',
     approved: 'bg-emerald-50 text-emerald-700',
@@ -169,7 +178,11 @@ export default function AttendanceIndex({
     shiftRosters,
     holidays,
 }: AttendanceProps) {
-    const [tab, setTab] = useState<AttTab>('clock');
+    const page = usePage();
+    const allowedTabs: AttTab[] = canManage
+        ? ['clock', 'shifts', 'emp_shifts', 'rosters', 'holidays']
+        : ['clock'];
+    const tab = getTabFromUrl<AttTab>(page.url, allowedTabs, 'clock');
     const [gpsStatus, setGpsStatus] = useState<string>('');
     const [dateFilter, setDateFilter] = useState(filters.date);
     const [adjustingId, setAdjustingId] = useState<number | null>(null);
@@ -295,41 +308,9 @@ export default function AttendanceIndex({
         });
     };
 
-    const tabs: { key: AttTab; label: string; visible: boolean; icon: typeof Clock }[] = [
-        { key: 'clock', label: 'Absensi Web & Rekap', visible: true, icon: Clock },
-        { key: 'shifts', label: 'Pola Kerja & Shift', visible: canManage, icon: Sliders },
-        { key: 'emp_shifts', label: 'Shift Karyawan', visible: canManage, icon: UserCheck },
-        { key: 'rosters', label: 'Roster Harian', visible: canManage, icon: CalendarDays },
-        { key: 'holidays', label: 'Hari Libur', visible: canManage, icon: Calendar },
-    ];
-
     return (
-        <AppLayout title="Absensi, Shift & Hari Libur (Modul 5)">
-            <Head title="Absensi & Shift" />
-
-            <div className="mb-6 flex flex-wrap gap-2">
-                {tabs
-                    .filter((t) => t.visible)
-                    .map((t) => {
-                        const Icon = t.icon;
-                        const active = tab === t.key;
-                        return (
-                            <button
-                                key={t.key}
-                                type="button"
-                                onClick={() => setTab(t.key)}
-                                className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
-                                    active
-                                        ? 'border-slate-900 bg-slate-900 text-white'
-                                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                                }`}
-                            >
-                                <Icon className="h-3.5 w-3.5" />
-                                {t.label}
-                            </button>
-                        );
-                    })}
-            </div>
+        <AppLayout title="Absensi & Shift" subtitle={ATT_TAB_LABELS[tab]}>
+            <Head title={`Absensi & Shift - ${ATT_TAB_LABELS[tab]}`} />
 
             {/* TAB 1: CLOCK-IN/OUT & DAILY LOG */}
             {tab === 'clock' && (
