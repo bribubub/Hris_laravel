@@ -1,22 +1,29 @@
-import { Head, router, useForm, usePage } from '@inertiajs/react';
+import { Head, Link, router, useForm, usePage } from '@inertiajs/react';
 import {
     AlertTriangle,
     Calendar,
     CalendarDays,
     Camera,
     CheckCircle2,
+    ChevronDown,
     Clock,
     Compass,
+    Loader2,
     LogIn,
     LogOut,
+    MapPin,
     Moon,
+    RefreshCw,
     Sliders,
     Trash2,
     UserCheck,
 } from 'lucide-react';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import AttendanceMap, { type MapOfficeLocation } from '@/Components/AttendanceMap';
+import SelfieCameraModal from '@/Components/SelfieCameraModal';
 import AppLayout from '@/Layouts/AppLayout';
 import { getTabFromUrl } from '@/lib/urlTab';
+import type { SharedPageProps } from '@/types';
 
 interface AttendanceFlagItem {
     id: number;
@@ -58,6 +65,16 @@ interface AttendanceRow {
     adjustments_count: number;
 }
 
+interface TodayStatusItem {
+    attendance_id: number;
+    status: 'clocked_in' | 'clocked_out';
+    clock_in_local: string | null;
+    clock_out_local: string | null;
+    attendance_type_label: string | null;
+    is_offsite_in: boolean;
+    approval_status: string;
+}
+
 interface AttendanceProps {
     canManage: boolean;
     canClock: boolean;
@@ -71,8 +88,11 @@ interface AttendanceProps {
         employee_number: string | null;
         work_date: string | null;
         shift_name: string | null;
+        clock_in_local?: string | null;
         clock_in_utc: string | null;
     }[];
+    todayStatuses: Record<string, TodayStatusItem>;
+    officeLocations: MapOfficeLocation[];
     activeEmployees: {
         employment_period_id: number;
         company_id: number;
@@ -161,6 +181,35 @@ const approvalColors: Record<string, string> = {
     rejected: 'bg-rose-50 text-rose-700',
 };
 
+function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
+    const R = 6371000;
+    const dLat = ((lat2 - lat1) * Math.PI) / 180;
+    const dLng = ((lng2 - lng1) * Math.PI) / 180;
+    const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos((lat1 * Math.PI) / 180) *
+            Math.cos((lat2 * Math.PI) / 180) *
+            Math.sin(dLng / 2) *
+            Math.sin(dLng / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+    return Math.round(R * c);
+}
+
+function formatDistance(meters: number | null): string {
+    if (meters === null) {
+        return '—';
+    }
+    return meters >= 1000 ? `${(meters / 1000).toFixed(2)} km` : `${meters} m`;
+}
+
+interface PendingCameraAction {
+    action: 'clock_in' | 'clock_out';
+    attendanceId?: number;
+    latitude: number;
+    longitude: number;
+    distanceLabel: string | null;
+}
+
 export default function AttendanceIndex({
     canManage,
     canClock,
@@ -168,6 +217,8 @@ export default function AttendanceIndex({
     filters,
     attendances,
     openAttendances,
+    todayStatuses,
+    officeLocations,
     activeEmployees,
     attendanceTypes,
     companies,
@@ -178,14 +229,29 @@ export default function AttendanceIndex({
     shiftRosters,
     holidays,
 }: AttendanceProps) {
-    const page = usePage();
+    const page = usePage<SharedPageProps>();
     const allowedTabs: AttTab[] = canManage
         ? ['clock', 'shifts', 'emp_shifts', 'rosters', 'holidays']
         : ['clock'];
     const tab = getTabFromUrl<AttTab>(page.url, allowedTabs, 'clock');
+
     const [gpsStatus, setGpsStatus] = useState<string>('');
+    const [actionLoading, setActionLoading] = useState(false);
+    const [actionError, setActionError] = useState<string | null>(null);
     const [dateFilter, setDateFilter] = useState(filters.date);
     const [adjustingId, setAdjustingId] = useState<number | null>(null);
+    const [showAdvanced, setShowAdvanced] = useState(false);
+    const [useManualCoords, setUseManualCoords] = useState(false);
+    const [nowClock, setNowClock] = useState<Date>(() => new Date());
+
+    const [userCoords, setUserCoords] = useState<{
+        latitude: number;
+        longitude: number;
+        accuracy?: number | null;
+        source: 'gps' | 'ip' | 'manual';
+    } | null>(null);
+
+    const [cameraAction, setCameraAction] = useState<PendingCameraAction | null>(null);
 
     const defaultCompanyId = companies[0]?.id ? String(companies[0].id) : '';
 
@@ -203,13 +269,255 @@ export default function AttendanceIndex({
               ? String(activeEmployees[0].employment_period_id)
               : '',
         attendance_type_id: attendanceTypes[0]?.id ? String(attendanceTypes[0].id) : '',
-        latitude: '-6.2250138',
-        longitude: '106.8095679',
+        latitude: officeLocations[0] ? String(officeLocations[0].latitude) : '-6.2250138',
+        longitude: officeLocations[0] ? String(officeLocations[0].longitude) : '106.8095679',
         selfie: null,
         notes: '',
     });
 
+    // Live ticking clock on clock tab
+    useEffect(() => {
+        if (tab !== 'clock') {
+            return;
+        }
+        const interval = window.setInterval(() => setNowClock(new Date()), 1000);
+        return () => window.clearInterval(interval);
+    }, [tab]);
+
+    const selectedEmployee = useMemo(
+        () =>
+            activeEmployees.find(
+                (emp) => String(emp.employment_period_id) === clockForm.data.employment_period_id
+            ) ?? null,
+        [activeEmployees, clockForm.data.employment_period_id]
+    );
+
+    const relevantOffices = useMemo(() => {
+        if (selectedEmployee) {
+            const branchOffices = officeLocations.filter(
+                (o) => o.branch_id === selectedEmployee.branch_id
+            );
+            if (branchOffices.length > 0) {
+                return branchOffices;
+            }
+        }
+        return officeLocations;
+    }, [officeLocations, selectedEmployee]);
+
+    const activeCoords = useMemo(() => {
+        if (useManualCoords) {
+            const lat = Number.parseFloat(clockForm.data.latitude);
+            const lng = Number.parseFloat(clockForm.data.longitude);
+            if (!Number.isNaN(lat) && !Number.isNaN(lng)) {
+                return { latitude: lat, longitude: lng, accuracy: null, source: 'manual' as const };
+            }
+        }
+        return userCoords;
+    }, [useManualCoords, clockForm.data.latitude, clockForm.data.longitude, userCoords]);
+
+    const geofenceEval = useMemo(() => {
+        if (!activeCoords || relevantOffices.length === 0) {
+            return {
+                nearestOffice: relevantOffices[0] ?? null,
+                distanceMeters: null as number | null,
+                isWithinRadius: null as boolean | null,
+            };
+        }
+
+        let nearest = relevantOffices[0];
+        let minDist = Number.POSITIVE_INFINITY;
+        for (const office of relevantOffices) {
+            const dist = haversineMeters(
+                activeCoords.latitude,
+                activeCoords.longitude,
+                office.latitude,
+                office.longitude
+            );
+            if (dist < minDist) {
+                minDist = dist;
+                nearest = office;
+            }
+        }
+
+        return {
+            nearestOffice: nearest,
+            distanceMeters: minDist,
+            isWithinRadius: minDist <= nearest.radius_meters,
+        };
+    }, [activeCoords, relevantOffices]);
+
+    const selectedTodayStatus = clockForm.data.employment_period_id
+        ? (todayStatuses[clockForm.data.employment_period_id] ?? null)
+        : null;
+
+    const selectedOpenAttendance = useMemo(
+        () =>
+            openAttendances.find(
+                (oa) => String(oa.employment_period_id) === clockForm.data.employment_period_id
+            ) ?? null,
+        [openAttendances, clockForm.data.employment_period_id]
+    );
+
+    const evaluatePointAgainstOffices = useCallback(
+        (lat: number, lng: number, branchId?: number | null) => {
+            const pool =
+                branchId != null
+                    ? officeLocations.filter((o) => o.branch_id === branchId)
+                    : relevantOffices;
+            const list = pool.length > 0 ? pool : relevantOffices;
+
+            if (list.length === 0) {
+                return { office: null, distance: null as number | null, isWithinRadius: false };
+            }
+
+            let nearest = list[0];
+            let minDist = Number.POSITIVE_INFINITY;
+            for (const office of list) {
+                const d = haversineMeters(lat, lng, office.latitude, office.longitude);
+                if (d < minDist) {
+                    minDist = d;
+                    nearest = office;
+                }
+            }
+            return {
+                office: nearest,
+                distance: minDist,
+                isWithinRadius: minDist <= nearest.radius_meters,
+            };
+        },
+        [officeLocations, relevantOffices]
+    );
+
+    const fetchIpLocation = useCallback(async () => {
+        const endpoints = [
+            async () => {
+                const res = await fetch('https://get.geojs.io/v1/ip/geo.json');
+                if (!res.ok) return null;
+                const d = await res.json();
+                const lat = Number.parseFloat(d.latitude);
+                const lng = Number.parseFloat(d.longitude);
+                return !Number.isNaN(lat) && !Number.isNaN(lng)
+                    ? { latitude: lat, longitude: lng }
+                    : null;
+            },
+            async () => {
+                const res = await fetch('https://ipwho.is/');
+                if (!res.ok) return null;
+                const d = await res.json();
+                if (d.success === false) return null;
+                const lat = Number(d.latitude);
+                const lng = Number(d.longitude);
+                return !Number.isNaN(lat) && !Number.isNaN(lng)
+                    ? { latitude: lat, longitude: lng }
+                    : null;
+            },
+        ];
+
+        for (const fn of endpoints) {
+            try {
+                const coords = await fn();
+                if (coords) {
+                    return coords;
+                }
+            } catch {
+                // try next provider
+            }
+        }
+        return null;
+    }, []);
+
+    const acquireCoordinates = useCallback(
+        async (silent = false): Promise<{ latitude: number; longitude: number; source: 'gps' | 'ip' | 'manual' } | null> => {
+            if (useManualCoords) {
+                const lat = Number.parseFloat(clockForm.data.latitude);
+                const lng = Number.parseFloat(clockForm.data.longitude);
+                if (!Number.isNaN(lat) && !Number.isNaN(lng)) {
+                    return { latitude: lat, longitude: lng, source: 'manual' };
+                }
+            }
+
+            if (navigator.geolocation) {
+                if (!silent) {
+                    setGpsStatus('Mencari lokasi GPS perangkat...');
+                }
+                try {
+                    const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
+                        navigator.geolocation.getCurrentPosition(resolve, reject, {
+                            enableHighAccuracy: true,
+                            timeout: 8000,
+                            maximumAge: 15000,
+                        });
+                    });
+                    const lat = Number(pos.coords.latitude.toFixed(7));
+                    const lng = Number(pos.coords.longitude.toFixed(7));
+                    setUserCoords({
+                        latitude: lat,
+                        longitude: lng,
+                        accuracy: pos.coords.accuracy,
+                        source: 'gps',
+                    });
+                    clockForm.setData((prev) => ({
+                        ...prev,
+                        latitude: lat.toFixed(7),
+                        longitude: lng.toFixed(7),
+                    }));
+                    setGpsStatus(`GPS akurat (±${Math.round(pos.coords.accuracy)} m)`);
+                    return { latitude: lat, longitude: lng, source: 'gps' };
+                } catch {
+                    // Fallback to IP Geolocation (like FINAL HRIS)
+                }
+            }
+
+            if (!silent) {
+                setGpsStatus('GPS tidak tersedia. Mencoba lokasi via IP...');
+            }
+            const ipLoc = await fetchIpLocation();
+            if (ipLoc) {
+                const lat = Number(ipLoc.latitude.toFixed(7));
+                const lng = Number(ipLoc.longitude.toFixed(7));
+                setUserCoords({
+                    latitude: lat,
+                    longitude: lng,
+                    accuracy: null,
+                    source: 'ip',
+                });
+                clockForm.setData((prev) => ({
+                    ...prev,
+                    latitude: lat.toFixed(7),
+                    longitude: lng.toFixed(7),
+                }));
+                setGpsStatus('Lokasi terdeteksi melalui IP-Geolocation');
+                return { latitude: lat, longitude: lng, source: 'ip' };
+            }
+
+            if (!silent) {
+                setGpsStatus('Lokasi gagal dideteksi otomatis.');
+            }
+            return null;
+        },
+        [useManualCoords, clockForm.data.latitude, clockForm.data.longitude, fetchIpLocation]
+    );
+
+    // Passive initial GPS acquisition on mount so map immediately shows user pin
+    useEffect(() => {
+        if (tab === 'clock' && canClock) {
+            void acquireCoordinates(true);
+        }
+    }, [tab, canClock]);
+
     const adjustForm = useForm({
+        clock_in_time: '08:00',
+        clock_out_time: '17:00',
+        reason: '',
+    });
+
+    const [showManualHr, setShowManualHr] = useState(false);
+    const manualHrForm = useForm({
+        employment_period_id: activeEmployees[0]?.employment_period_id
+            ? String(activeEmployees[0].employment_period_id)
+            : '',
+        work_date: new Date().toISOString().slice(0, 10),
+        attendance_type_id: attendanceTypes[0]?.id ? String(attendanceTypes[0].id) : '',
         clock_in_time: '08:00',
         clock_out_time: '17:00',
         reason: '',
@@ -257,44 +565,180 @@ export default function AttendanceIndex({
         is_mass_leave: false,
     });
 
-    const detectGps = () => {
-        if (!navigator.geolocation) {
-            setGpsStatus('Browser tidak mendukung Geolocation.');
-            return;
-        }
-        setGpsStatus('Mengambil koordinat GPS...');
-        navigator.geolocation.getCurrentPosition(
-            (pos) => {
-                clockForm.setData('latitude', pos.coords.latitude.toFixed(7));
-                clockForm.setData('longitude', pos.coords.longitude.toFixed(7));
-                setGpsStatus(`GPS akurat (±${Math.round(pos.coords.accuracy)}m)`);
+    const detectGps = async () => {
+        setActionError(null);
+        setUseManualCoords(false);
+        setActionLoading(true);
+        await acquireCoordinates(false);
+        setActionLoading(false);
+    };
+
+    const executeClockInPost = (latitude: number, longitude: number, selfie: File | null) => {
+        setActionLoading(true);
+        setActionError(null);
+        router.post(
+            '/attendance/clock-in',
+            {
+                employment_period_id: clockForm.data.employment_period_id,
+                attendance_type_id: clockForm.data.attendance_type_id,
+                latitude: latitude.toFixed(7),
+                longitude: longitude.toFixed(7),
+                selfie,
+                notes: clockForm.data.notes,
             },
-            () => {
-                setGpsStatus('Izin lokasi ditolak / tidak tersedia. Gunakan input koordinat.');
-            },
-            { enableHighAccuracy: true, timeout: 10000 }
+            {
+                forceFormData: true,
+                preserveScroll: true,
+                onSuccess: () => {
+                    clockForm.reset('selfie', 'notes');
+                    setGpsStatus('Clock-In berhasil dicatat.');
+                },
+                onError: (errors) => {
+                    const msg =
+                        errors.selfie ??
+                        errors.employment_period_id ??
+                        errors.attendance_type_id ??
+                        errors.latitude ??
+                        'Gagal mencatat clock-in.';
+                    setActionError(msg);
+                    // If server insists selfie is required (boundary edge case), open camera modal automatically
+                    if (errors.selfie && !selfie) {
+                        setCameraAction({
+                            action: 'clock_in',
+                            latitude,
+                            longitude,
+                            distanceLabel: 'Di luar radius server',
+                        });
+                    }
+                },
+                onFinish: () => setActionLoading(false),
+            }
         );
     };
 
-    const submitClockIn = (e: FormEvent) => {
-        e.preventDefault();
-        clockForm.post('/attendance/clock-in', {
-            forceFormData: true,
-            preserveScroll: true,
-            onSuccess: () => clockForm.reset('selfie', 'notes'),
-        });
-    };
-
-    const triggerClockOut = (attendanceId: number) => {
+    const executeClockOutPost = (
+        attendanceId: number,
+        latitude: number,
+        longitude: number,
+        selfie: File | null
+    ) => {
+        setActionLoading(true);
+        setActionError(null);
         router.post(
             `/attendance/${attendanceId}/clock-out`,
             {
-                latitude: clockForm.data.latitude,
-                longitude: clockForm.data.longitude,
-                selfie: clockForm.data.selfie,
+                latitude: latitude.toFixed(7),
+                longitude: longitude.toFixed(7),
+                selfie,
             },
-            { forceFormData: true, preserveScroll: true }
+            {
+                forceFormData: true,
+                preserveScroll: true,
+                onSuccess: () => {
+                    clockForm.reset('selfie');
+                    setGpsStatus('Clock-Out berhasil dicatat.');
+                },
+                onError: (errors) => {
+                    const msg = errors.selfie ?? errors.latitude ?? 'Gagal mencatat clock-out.';
+                    setActionError(msg);
+                    if (errors.selfie && !selfie) {
+                        setCameraAction({
+                            action: 'clock_out',
+                            attendanceId,
+                            latitude,
+                            longitude,
+                            distanceLabel: 'Di luar radius server',
+                        });
+                    }
+                },
+                onFinish: () => setActionLoading(false),
+            }
         );
+    };
+
+    const handleSmartClockAction = async (
+        action: 'clock_in' | 'clock_out',
+        overrideAttendanceId?: number,
+        overrideBranchId?: number | null
+    ) => {
+        setActionError(null);
+
+        if (action === 'clock_in' && canManage && !clockForm.data.employment_period_id) {
+            setActionError('Silakan pilih karyawan aktif terlebih dahulu.');
+            return;
+        }
+
+        const targetAttendanceId = overrideAttendanceId ?? selectedOpenAttendance?.id;
+        if (action === 'clock_out' && !targetAttendanceId) {
+            setActionError('Belum ada sesi clock-in aktif untuk dilakukan clock-out.');
+            return;
+        }
+
+        setActionLoading(true);
+        const coords = await acquireCoordinates(false);
+
+        if (!coords) {
+            setActionLoading(false);
+            const proceed = window.confirm(
+                'Lokasi gagal dideteksi otomatis. Lanjut absensi sebagai Luar Kantor dengan swafoto?'
+            );
+            if (!proceed) {
+                return;
+            }
+            const fallbackLat = Number.parseFloat(clockForm.data.latitude) || 0;
+            const fallbackLng = Number.parseFloat(clockForm.data.longitude) || 0;
+            setCameraAction({
+                action,
+                attendanceId: targetAttendanceId,
+                latitude: fallbackLat,
+                longitude: fallbackLng,
+                distanceLabel: 'GPS tidak terdeteksi',
+            });
+            return;
+        }
+
+        const evalResult = evaluatePointAgainstOffices(
+            coords.latitude,
+            coords.longitude,
+            overrideBranchId ?? selectedEmployee?.branch_id
+        );
+
+        if (evalResult.isWithinRadius) {
+            setGpsStatus(
+                `Lokasi: Di Dalam Radius ${evalResult.office?.name ?? 'Kantor'} (${formatDistance(evalResult.distance)}). Memproses...`
+            );
+            if (action === 'clock_in') {
+                executeClockInPost(coords.latitude, coords.longitude, null);
+            } else if (targetAttendanceId) {
+                executeClockOutPost(targetAttendanceId, coords.latitude, coords.longitude, null);
+            }
+        } else {
+            setActionLoading(false);
+            setGpsStatus(
+                `Di luar radius kantor (${formatDistance(evalResult.distance)}). Membuka kamera swafoto...`
+            );
+            setCameraAction({
+                action,
+                attendanceId: targetAttendanceId,
+                latitude: coords.latitude,
+                longitude: coords.longitude,
+                distanceLabel: formatDistance(evalResult.distance),
+            });
+        }
+    };
+
+    const handleCameraCapture = (file: File) => {
+        if (!cameraAction) {
+            return;
+        }
+        const pending = cameraAction;
+        setCameraAction(null);
+
+        if (pending.action === 'clock_in') {
+            executeClockInPost(pending.latitude, pending.longitude, file);
+        } else if (pending.attendanceId) {
+            executeClockOutPost(pending.attendanceId, pending.latitude, pending.longitude, file);
+        }
     };
 
     const submitAdjust = (e: FormEvent, attendanceId: number) => {
@@ -308,75 +752,470 @@ export default function AttendanceIndex({
         });
     };
 
+    const greetingName =
+        selectedEmployee?.full_name ??
+        page.props.auth.user?.employee_name ??
+        page.props.auth.user?.email ??
+        'Karyawan';
+
+    const todayStatusText = selectedTodayStatus
+        ? selectedTodayStatus.status === 'clocked_out'
+            ? `Sudah Clock Out (${selectedTodayStatus.clock_out_local ?? '—'})`
+            : `Sudah Clock In (${selectedTodayStatus.clock_in_local ?? '—'})`
+        : 'Belum Absen Hari Ini';
+
+    const todayStatusBadgeCls = selectedTodayStatus
+        ? selectedTodayStatus.status === 'clocked_out'
+            ? 'bg-emerald-50 text-emerald-700 ring-emerald-600/20'
+            : 'bg-amber-50 text-amber-800 ring-amber-600/20'
+        : 'bg-slate-100 text-slate-700 ring-slate-500/20';
+
     return (
         <AppLayout title="Absensi & Shift" subtitle={ATT_TAB_LABELS[tab]}>
             <Head title={`Absensi & Shift - ${ATT_TAB_LABELS[tab]}`} />
+
+            {/* Live Front-Camera Selfie Modal (auto-opened when outside geofence radius) */}
+            <SelfieCameraModal
+                open={cameraAction !== null}
+                actionLabel={cameraAction?.action === 'clock_out' ? 'Clock Out' : 'Clock In'}
+                distanceLabel={cameraAction?.distanceLabel ?? null}
+                onCapture={handleCameraCapture}
+                onClose={() => {
+                    setCameraAction(null);
+                    setGpsStatus('Swafoto dibatalkan.');
+                }}
+            />
 
             {/* TAB 1: CLOCK-IN/OUT & DAILY LOG */}
             {tab === 'clock' && (
                 <div className="space-y-6">
                     {canClock && (
-                        <div className="grid gap-6 lg:grid-cols-3">
-                            <form
-                                onSubmit={submitClockIn}
-                                className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-2"
-                            >
-                                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                                    <h2 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-                                        <LogIn className="h-4 w-4 text-emerald-600" /> Absensi Web
-                                        (Validasi GPS Server + Swafoto Privat)
-                                    </h2>
-                                    <button
-                                        type="button"
-                                        onClick={detectGps}
-                                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                                    >
-                                        <Compass className="h-3.5 w-3.5" /> Ambil GPS Perangkat
-                                    </button>
+                        <div className="grid gap-6 lg:grid-cols-12">
+                            {/* Left: Live Geofence Map (inspired by FINAL HRIS) */}
+                            <div className="flex flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs lg:col-span-7">
+                                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3">
+                                    <div className="flex items-center gap-2">
+                                        <MapPin className="h-4 w-4 text-orange-500" />
+                                        <div>
+                                            <p className="text-xs font-semibold text-slate-900">
+                                                Peta Lokasi & Radius Geofence Kantor
+                                            </p>
+                                            <p className="text-[11px] text-slate-500">
+                                                {geofenceEval.nearestOffice
+                                                    ? `${geofenceEval.nearestOffice.name} (Radius ${geofenceEval.nearestOffice.radius_meters} m)`
+                                                    : 'Belum ada titik geofence kantor terdaftar'}
+                                            </p>
+                                        </div>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        {geofenceEval.isWithinRadius !== null && (
+                                            <span
+                                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold ring-1 ring-inset ${
+                                                    geofenceEval.isWithinRadius
+                                                        ? 'bg-emerald-50 text-emerald-700 ring-emerald-600/20'
+                                                        : 'bg-amber-50 text-amber-800 ring-amber-600/20'
+                                                }`}
+                                            >
+                                                {geofenceEval.isWithinRadius
+                                                    ? `Di Kantor · ${formatDistance(geofenceEval.distanceMeters)}`
+                                                    : `Luar Radius · ${formatDistance(geofenceEval.distanceMeters)}`}
+                                            </span>
+                                        )}
+                                        <button
+                                            type="button"
+                                            disabled={actionLoading}
+                                            onClick={() => void detectGps()}
+                                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+                                            title="Deteksi ulang GPS perangkat"
+                                        >
+                                            <RefreshCw
+                                                className={`h-3.5 w-3.5 ${actionLoading ? 'animate-spin' : ''}`}
+                                            />
+                                            GPS
+                                        </button>
+                                    </div>
                                 </div>
 
-                                {gpsStatus && (
-                                    <p className="mb-3 text-xs text-sky-700">{gpsStatus}</p>
-                                )}
+                                <div className="relative flex-1 p-3">
+                                    <AttendanceMap
+                                        offices={relevantOffices}
+                                        userLocation={activeCoords}
+                                        isWithinRadius={geofenceEval.isWithinRadius}
+                                        nearestDistanceMeters={geofenceEval.distanceMeters}
+                                    />
+                                </div>
 
-                                <div className="grid gap-3 sm:grid-cols-3">
-                                    {canManage && (
+                                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/70 px-4 py-2.5 text-[11px] text-slate-600">
+                                    <span className="flex items-center gap-1.5">
+                                        <Compass className="h-3.5 w-3.5 text-sky-600" />
+                                        {activeCoords
+                                            ? `${activeCoords.latitude.toFixed(6)}, ${activeCoords.longitude.toFixed(6)} (${
+                                                  activeCoords.source === 'gps'
+                                                      ? 'GPS'
+                                                      : activeCoords.source === 'ip'
+                                                        ? 'IP Fallback'
+                                                        : 'Manual'
+                                              })`
+                                            : 'Menunggu deteksi lokasi...'}
+                                    </span>
+                                    <span>
+                                        {geofenceEval.isWithinRadius === false
+                                            ? 'Kamera swafoto akan terbuka otomatis saat absen'
+                                            : 'Dalam radius: absensi langsung tanpa swafoto'}
+                                    </span>
+                                </div>
+                            </div>
+
+                            {/* Right: Smart Clock-In / Clock-Out Control Card (inspired by FINAL HRIS) */}
+                            <div className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-5">
+                                <div className="space-y-4">
+                                    {/* Greeting + Live Clock */}
+                                    <div className="flex items-start justify-between gap-3">
                                         <div>
+                                            <p className="text-xs font-medium text-slate-500">
+                                                {nowClock.toLocaleDateString('id-ID', {
+                                                    weekday: 'long',
+                                                    day: 'numeric',
+                                                    month: 'long',
+                                                    year: 'numeric',
+                                                })}
+                                            </p>
+                                            <h2 className="mt-0.5 text-lg font-bold tracking-tight text-slate-900">
+                                                Hi, {greetingName}!
+                                            </h2>
+                                        </div>
+                                        <div className="rounded-xl bg-slate-900 px-3 py-1.5 text-right font-mono text-sm font-bold text-white">
+                                            {nowClock.toLocaleTimeString('id-ID', {
+                                                hour: '2-digit',
+                                                minute: '2-digit',
+                                                second: '2-digit',
+                                            })}
+                                        </div>
+                                    </div>
+
+                                    {/* Today Status Banner */}
+                                    <div className="flex items-center justify-between rounded-xl border border-slate-100 bg-slate-50 px-3.5 py-2.5">
+                                        <span className="text-xs font-medium text-slate-600">
+                                            Status Hari Ini
+                                        </span>
+                                        <span
+                                            className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ring-1 ring-inset ${todayStatusBadgeCls}`}
+                                        >
+                                            {todayStatusText}
+                                        </span>
+                                    </div>
+
+                                    {/* Employee (Admin) & Attendance Type */}
+                                    <div className="grid gap-3 sm:grid-cols-2">
+                                        {canManage && (
+                                            <div className="sm:col-span-2">
+                                                <label className="text-xs font-medium text-slate-600">
+                                                    Karyawan Aktif
+                                                </label>
+                                                <select
+                                                    value={clockForm.data.employment_period_id}
+                                                    onChange={(e) =>
+                                                        clockForm.setData(
+                                                            'employment_period_id',
+                                                            e.target.value
+                                                        )
+                                                    }
+                                                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                                                >
+                                                    <option value="">Pilih Karyawan...</option>
+                                                    {activeEmployees.map((emp) => (
+                                                        <option
+                                                            key={emp.employment_period_id}
+                                                            value={emp.employment_period_id}
+                                                        >
+                                                            {emp.employee_number} — {emp.full_name}
+                                                        </option>
+                                                    ))}
+                                                </select>
+                                            </div>
+                                        )}
+
+                                        <div className="sm:col-span-2">
                                             <label className="text-xs font-medium text-slate-600">
-                                                Karyawan Aktif
+                                                Tipe Kehadiran
                                             </label>
                                             <select
-                                                required
-                                                value={clockForm.data.employment_period_id}
+                                                value={clockForm.data.attendance_type_id}
                                                 onChange={(e) =>
                                                     clockForm.setData(
-                                                        'employment_period_id',
+                                                        'attendance_type_id',
                                                         e.target.value
                                                     )
                                                 }
                                                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
                                             >
-                                                <option value="">Pilih Karyawan...</option>
-                                                {activeEmployees.map((emp) => (
-                                                    <option
-                                                        key={emp.employment_period_id}
-                                                        value={emp.employment_period_id}
-                                                    >
-                                                        {emp.employee_number} — {emp.full_name}
+                                                {attendanceTypes.map((at) => (
+                                                    <option key={at.id} value={at.id}>
+                                                        {at.label_id}
                                                     </option>
                                                 ))}
                                             </select>
                                         </div>
+                                    </div>
+
+                                    {/* Primary Action Buttons (Clock In & Clock Out — FINAL HRIS style) */}
+                                    <div className="space-y-2.5 pt-1">
+                                        <button
+                                            type="button"
+                                            disabled={actionLoading}
+                                            onClick={() => void handleSmartClockAction('clock_in')}
+                                            className="flex w-full items-center justify-center gap-2 rounded-xl bg-orange-500 px-4 py-3 text-sm font-semibold text-white shadow-xs transition hover:bg-orange-600 disabled:cursor-not-allowed disabled:opacity-60"
+                                        >
+                                            {actionLoading ? (
+                                                <Loader2 className="h-4 w-4 animate-spin" />
+                                            ) : (
+                                                <LogIn className="h-4 w-4" />
+                                            )}
+                                            {actionLoading ? 'Memproses Lokasi...' : 'Clock In'}
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            disabled={actionLoading || !selectedOpenAttendance}
+                                            onClick={() => void handleSmartClockAction('clock_out')}
+                                            className="flex w-full items-center justify-center gap-2 rounded-xl border-2 border-orange-500 bg-white px-4 py-2.5 text-sm font-semibold text-orange-600 transition hover:bg-orange-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-400 disabled:hover:bg-white"
+                                        >
+                                            <LogOut className="h-4 w-4" />
+                                            Clock Out
+                                            {selectedOpenAttendance?.clock_in_local
+                                                ? ` (Masuk ${selectedOpenAttendance.clock_in_local})`
+                                                : ''}
+                                        </button>
+                                    </div>
+
+                                    {/* Live Status & Error Feedback */}
+                                    {gpsStatus && (
+                                        <p className="text-center text-xs text-slate-600">
+                                            {gpsStatus}
+                                        </p>
                                     )}
 
+                                    {actionError && (
+                                        <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
+                                            {actionError}
+                                        </div>
+                                    )}
+                                </div>
+
+                                {/* Collapsible Notes & Manual Coordinate Override */}
+                                <div className="mt-4 border-t border-slate-100 pt-3">
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowAdvanced((v) => !v)}
+                                        className="flex w-full items-center justify-between text-xs font-medium text-slate-500 hover:text-slate-800"
+                                    >
+                                        <span>Catatan & Koordinat Manual (Opsional)</span>
+                                        <ChevronDown
+                                            className={`h-4 w-4 transition-transform ${showAdvanced ? 'rotate-180' : ''}`}
+                                        />
+                                    </button>
+
+                                    {showAdvanced && (
+                                        <div className="mt-3 space-y-2.5">
+                                            <input
+                                                type="text"
+                                                placeholder="Catatan tambahan (opsional)..."
+                                                value={clockForm.data.notes}
+                                                onChange={(e) =>
+                                                    clockForm.setData('notes', e.target.value)
+                                                }
+                                                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+                                            />
+                                            <label className="flex items-center gap-2 text-xs text-slate-600">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={useManualCoords}
+                                                    onChange={(e) =>
+                                                        setUseManualCoords(e.target.checked)
+                                                    }
+                                                />
+                                                Gunakan koordinat manual (tanpa auto-GPS)
+                                            </label>
+                                            {useManualCoords && (
+                                                <div className="grid grid-cols-2 gap-2">
+                                                    <input
+                                                        type="number"
+                                                        step="0.0000001"
+                                                        placeholder="Latitude"
+                                                        value={clockForm.data.latitude}
+                                                        onChange={(e) =>
+                                                            clockForm.setData(
+                                                                'latitude',
+                                                                e.target.value
+                                                            )
+                                                        }
+                                                        className="rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
+                                                    />
+                                                    <input
+                                                        type="number"
+                                                        step="0.0000001"
+                                                        placeholder="Longitude"
+                                                        value={clockForm.data.longitude}
+                                                        onChange={(e) =>
+                                                            clockForm.setData(
+                                                                'longitude',
+                                                                e.target.value
+                                                            )
+                                                        }
+                                                        className="rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
+                                                    />
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Open Clock-Out Sessions Strip (shown when there are active sessions) */}
+                    {canClock && openAttendances.length > 0 && (
+                        <div className="rounded-2xl border border-amber-200 bg-amber-50/40 p-4 shadow-xs">
+                            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                                <h2 className="flex items-center gap-1.5 text-xs font-semibold text-amber-900">
+                                    <LogOut className="h-4 w-4 text-amber-600" /> Sesi Aktif Menunggu
+                                    Clock-Out ({openAttendances.length})
+                                </h2>
+                                <Link
+                                    href="/requests?tab=correction"
+                                    className="text-xs font-medium text-amber-800 underline hover:text-amber-950"
+                                >
+                                    Lupa Clock-In / Clock-Out? Ajukan Koreksi Absensi →
+                                </Link>
+                            </div>
+                            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                                {openAttendances.map((oa) => {
+                                    const emp = activeEmployees.find(
+                                        (e) => e.employment_period_id === oa.employment_period_id
+                                    );
+                                    return (
+                                        <div
+                                            key={oa.id}
+                                            className="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-white p-3 text-xs"
+                                        >
+                                            <div className="min-w-0">
+                                                <p className="truncate font-semibold text-slate-900">
+                                                    {oa.employee_name} ({oa.employee_number})
+                                                </p>
+                                                <p className="text-[11px] text-slate-500">
+                                                    {oa.work_date} · {oa.shift_name}
+                                                    {oa.clock_in_local
+                                                        ? ` · Masuk ${oa.clock_in_local}`
+                                                        : ''}
+                                                </p>
+                                            </div>
+                                            <button
+                                                type="button"
+                                                disabled={actionLoading}
+                                                onClick={() =>
+                                                    void handleSmartClockAction(
+                                                        'clock_out',
+                                                        oa.id,
+                                                        emp?.branch_id ?? null
+                                                    )
+                                                }
+                                                className="shrink-0 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+                                            >
+                                                Clock Out
+                                            </button>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </div>
+                    )}
+
+                    {/* HR Manual Past-Date Attendance Entry */}
+                    {canManage && (
+                        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
+                            <button
+                                type="button"
+                                onClick={() => setShowManualHr((v) => !v)}
+                                className="flex w-full items-center justify-between text-left"
+                            >
+                                <div>
+                                    <p className="text-xs font-semibold text-slate-900">
+                                        Input Kehadiran Manual HR (Tanggal Lampau / Lupa Clock-In)
+                                    </p>
+                                    <p className="text-[11px] text-slate-500">
+                                        Khusus HR: catat kehadiran manual untuk tanggal kosong
+                                        dengan jejak audit lengkap di attendance_adjustments &
+                                        audit_logs.
+                                    </p>
+                                </div>
+                                <ChevronDown
+                                    className={`h-4 w-4 text-slate-500 transition-transform ${showManualHr ? 'rotate-180' : ''}`}
+                                />
+                            </button>
+
+                            {showManualHr && (
+                                <form
+                                    onSubmit={(e: FormEvent) => {
+                                        e.preventDefault();
+                                        manualHrForm.post('/attendance/manual', {
+                                            preserveScroll: true,
+                                            onSuccess: () => {
+                                                manualHrForm.reset('reason');
+                                                setShowManualHr(false);
+                                            },
+                                        });
+                                    }}
+                                    className="mt-4 grid gap-3 border-t border-slate-100 pt-4 sm:grid-cols-3"
+                                >
+                                    <div>
+                                        <label className="text-xs font-medium text-slate-600">
+                                            Karyawan Aktif
+                                        </label>
+                                        <select
+                                            required
+                                            value={manualHrForm.data.employment_period_id}
+                                            onChange={(e) =>
+                                                manualHrForm.setData(
+                                                    'employment_period_id',
+                                                    e.target.value
+                                                )
+                                            }
+                                            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                                        >
+                                            <option value="">Pilih Karyawan...</option>
+                                            {activeEmployees.map((emp) => (
+                                                <option
+                                                    key={emp.employment_period_id}
+                                                    value={emp.employment_period_id}
+                                                >
+                                                    {emp.employee_number} — {emp.full_name}
+                                                </option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className="text-xs font-medium text-slate-600">
+                                            Tanggal Kerja
+                                        </label>
+                                        <input
+                                            type="date"
+                                            required
+                                            max={new Date().toISOString().slice(0, 10)}
+                                            value={manualHrForm.data.work_date}
+                                            onChange={(e) =>
+                                                manualHrForm.setData('work_date', e.target.value)
+                                            }
+                                            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                                        />
+                                    </div>
                                     <div>
                                         <label className="text-xs font-medium text-slate-600">
                                             Tipe Kehadiran
                                         </label>
                                         <select
-                                            value={clockForm.data.attendance_type_id}
+                                            value={manualHrForm.data.attendance_type_id}
                                             onChange={(e) =>
-                                                clockForm.setData(
+                                                manualHrForm.setData(
                                                     'attendance_type_id',
                                                     e.target.value
                                                 )
@@ -390,112 +1229,76 @@ export default function AttendanceIndex({
                                             ))}
                                         </select>
                                     </div>
-
                                     <div>
                                         <label className="text-xs font-medium text-slate-600">
-                                            Swafoto (Wajib jika di luar radius)
+                                            Jam Masuk
                                         </label>
                                         <input
-                                            type="file"
-                                            accept="image/*"
-                                            capture="user"
+                                            type="time"
+                                            required
+                                            value={manualHrForm.data.clock_in_time}
                                             onChange={(e) =>
-                                                clockForm.setData(
-                                                    'selfie',
-                                                    e.target.files?.[0] ?? null
+                                                manualHrForm.setData(
+                                                    'clock_in_time',
+                                                    e.target.value
                                                 )
                                             }
-                                            className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                                            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
                                         />
                                     </div>
-
                                     <div>
                                         <label className="text-xs font-medium text-slate-600">
-                                            Latitude
+                                            Jam Pulang (Opsional)
                                         </label>
                                         <input
-                                            type="number"
-                                            step="0.0000001"
-                                            required
-                                            value={clockForm.data.latitude}
+                                            type="time"
+                                            value={manualHrForm.data.clock_out_time}
                                             onChange={(e) =>
-                                                clockForm.setData('latitude', e.target.value)
+                                                manualHrForm.setData(
+                                                    'clock_out_time',
+                                                    e.target.value
+                                                )
                                             }
-                                            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
+                                            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
                                         />
                                     </div>
-
                                     <div>
                                         <label className="text-xs font-medium text-slate-600">
-                                            Longitude
+                                            Alasan Input Manual (Wajib)
                                         </label>
                                         <input
-                                            type="number"
-                                            step="0.0000001"
+                                            type="text"
                                             required
-                                            value={clockForm.data.longitude}
+                                            placeholder="Contoh: Karyawan hadir, lupa clock-in..."
+                                            value={manualHrForm.data.reason}
                                             onChange={(e) =>
-                                                clockForm.setData('longitude', e.target.value)
+                                                manualHrForm.setData('reason', e.target.value)
                                             }
-                                            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
+                                            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
                                         />
                                     </div>
-
-                                    <div className="flex items-end">
+                                    {(manualHrForm.errors.work_date ||
+                                        manualHrForm.errors.clock_out_time ||
+                                        manualHrForm.errors.reason) && (
+                                        <p className="text-xs font-medium text-rose-600 sm:col-span-3">
+                                            {manualHrForm.errors.work_date ??
+                                                manualHrForm.errors.clock_out_time ??
+                                                manualHrForm.errors.reason}
+                                        </p>
+                                    )}
+                                    <div className="sm:col-span-3">
                                         <button
                                             type="submit"
-                                            disabled={clockForm.processing}
-                                            className="w-full rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                                            disabled={manualHrForm.processing}
+                                            className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
                                         >
-                                            {clockForm.processing ? 'Memproses...' : 'Clock-In Sekarang'}
+                                            {manualHrForm.processing
+                                                ? 'Menyimpan...'
+                                                : 'Simpan Kehadiran Manual'}
                                         </button>
                                     </div>
-                                </div>
-
-                                {(clockForm.errors.employment_period_id ||
-                                    clockForm.errors.selfie) && (
-                                    <p className="mt-2.5 text-xs font-medium text-rose-600">
-                                        {clockForm.errors.employment_period_id ??
-                                            clockForm.errors.selfie}
-                                    </p>
-                                )}
-                            </form>
-
-                            {/* Open Clock-Out Sessions */}
-                            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-                                <h2 className="mb-3 flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-                                    <LogOut className="h-4 w-4 text-amber-600" /> Sesi Aktif (Belum
-                                    Clock-Out)
-                                </h2>
-                                {openAttendances.length === 0 ? (
-                                    <p className="text-xs text-slate-500">
-                                        Tidak ada sesi absensi aktif yang menunggu clock-out.
-                                    </p>
-                                ) : (
-                                    <div className="space-y-2.5">
-                                        {openAttendances.map((oa) => (
-                                            <div
-                                                key={oa.id}
-                                                className="rounded-xl border border-amber-200 bg-amber-50/50 p-3 text-xs"
-                                            >
-                                                <p className="font-semibold text-slate-900">
-                                                    {oa.employee_name} ({oa.employee_number})
-                                                </p>
-                                                <p className="text-[11px] text-slate-600">
-                                                    {oa.work_date} · {oa.shift_name}
-                                                </p>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => triggerClockOut(oa.id)}
-                                                    className="mt-2 w-full rounded-lg bg-slate-900 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
-                                                >
-                                                    Clock-Out Sekarang
-                                                </button>
-                                            </div>
-                                        ))}
-                                    </div>
-                                )}
-                            </div>
+                                </form>
+                            )}
                         </div>
                     )}
 

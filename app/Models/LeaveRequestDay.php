@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class LeaveRequestDay extends Model
 {
@@ -28,5 +29,10 @@ class LeaveRequestDay extends Model
             'duration_minutes' => 'integer',
             'is_unpaid' => 'boolean',
         ];
+    }
+
+    public function leaveRequest(): BelongsTo
+    {
+        return $this->belongsTo(LeaveRequest::class, 'leave_request_id', 'request_id');
     }
 }

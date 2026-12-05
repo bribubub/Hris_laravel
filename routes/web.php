@@ -170,6 +170,7 @@ Route::middleware(['auth', 'active.user'])->group(function (): void {
             });
 
             Route::middleware('permission:attendance.manage')->group(function (): void {
+                Route::post('/manual', [AttendanceController::class, 'storeManual'])->name('manual.store');
                 Route::patch('/{attendance}/adjust', [AttendanceController::class, 'adjust'])->name('adjust');
                 Route::patch('/{attendance}/approve', [AttendanceController::class, 'approve'])->name('approve');
                 Route::patch('/flags/{flag}/resolve', [AttendanceController::class, 'resolveFlag'])->name('flags.resolve');
@@ -193,6 +194,7 @@ Route::middleware(['auth', 'active.user'])->group(function (): void {
             Route::middleware('permission:request.submit')->group(function (): void {
                 Route::post('/leave', [RequestHubController::class, 'storeLeave'])->name('leave.store');
                 Route::post('/overtime', [RequestHubController::class, 'storeOvertime'])->name('overtime.store');
+                Route::post('/attendance-correction', [RequestHubController::class, 'storeAttendanceCorrection'])->name('attendance-correction.store');
                 Route::post('/wfh', [RequestHubController::class, 'storeWfh'])->name('wfh.store');
                 Route::post('/shift-change', [RequestHubController::class, 'storeShiftChange'])->name('shift-change.store');
                 Route::post('/reimbursement', [RequestHubController::class, 'storeReimbursement'])->name('reimbursement.store');

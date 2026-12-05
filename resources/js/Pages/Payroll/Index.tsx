@@ -194,6 +194,8 @@ interface PayrollProps {
     complianceStats: {
         terRatesCount: number;
         bpjsRatesCount: number;
+        alphaDeductionEnabled: boolean;
+        alphaWorkingDaysDivisor: number;
     };
 }
 
@@ -328,7 +330,12 @@ export default function PayrollIndex({
                     <ShieldCheck className="h-4 w-4 text-emerald-700" />
                     Mesin Pajak & BPJS Aktif: PP 58/2023 ({complianceStats.terRatesCount} Lapisan
                     TER A/B/C) · BPJS 5-Tier JKK ({complianceStats.bpjsRatesCount} Tarif) · UU HPP
-                    1721-A1
+                    1721-A1 · Potongan Alpha Otomatis:{' '}
+                    <strong>
+                        {complianceStats.alphaDeductionEnabled
+                            ? `Aktif (1/${complianceStats.alphaWorkingDaysDivisor})`
+                            : 'Nonaktif'}
+                    </strong>
                 </span>
                 <span className="font-mono text-[11px] text-emerald-700">
                     Audit Akses Gaji Aktif (access_logs)

@@ -20,8 +20,10 @@ use App\Models\PayslipItem;
 use App\Models\Pph21Monthly;
 use App\Models\PtkpValue;
 use App\Models\ReimbursementRequest;
+use App\Models\Setting;
 use App\Models\StoredFile;
 use App\Models\User;
+use App\Services\Attendance\AttendanceService;
 use App\Services\Security\PiiCipher;
 use App\Services\Security\SecurityLogger;
 use Carbon\Carbon;
@@ -38,6 +40,7 @@ final class PayrollEngineService
     public function __construct(
         private readonly BpjsCalculatorService $bpjsCalculator,
         private readonly Pph21CalculatorService $pph21Calculator,
+        private readonly AttendanceService $attendanceService,
         private readonly PiiCipher $piiCipher,
         private readonly SecurityLogger $securityLogger,
     ) {}
@@ -79,6 +82,22 @@ final class PayrollEngineService
                 ->get();
 
             $defaultPtkp = PtkpValue::query()->where('code', 'TK/0')->firstOrFail();
+
+            $alphaEnabledSetting = Setting::query()
+                ->where('setting_key', 'payroll.alpha_deduction_enabled')
+                ->where(fn ($q) => $q->where('company_id', $company->id)->orWhereNull('company_id'))
+                ->orderByRaw('company_id IS NULL ASC')
+                ->value('setting_value');
+            $alphaDeductionEnabled = $alphaEnabledSetting === null
+                ? true
+                : ! in_array(strtolower(trim((string) $alphaEnabledSetting)), ['0', 'false', 'no', 'off'], true);
+
+            $workingDaysSetting = Setting::query()
+                ->where('setting_key', 'payroll.default_working_days_month')
+                ->where(fn ($q) => $q->where('company_id', $company->id)->orWhereNull('company_id'))
+                ->orderByRaw('company_id IS NULL ASC')
+                ->value('setting_value');
+            $workingDaysDivisor = max(1, (int) ($workingDaysSetting ?: 21));
 
             foreach ($activePeriods as $empPeriod) {
                 $salaryHeader = EmployeeSalary::query()
@@ -317,6 +336,44 @@ final class PayrollEngineService
                             'source_id' => $inst->id,
                         ];
                     }
+
+                    // 5b. Automatic Alpha / Unexcused Absence Deduction (Prorata 1/21 working days)
+                    $attendanceSummary = $this->attendanceService->calculateAttendanceSummaryForPeriod(
+                        period: $empPeriod,
+                        startDate: $period->attendance_start_date->toDateString(),
+                        endDate: $period->attendance_end_date->toDateString(),
+                    );
+
+                    if ($alphaDeductionEnabled && $attendanceSummary['alpha_days'] > 0 && $fixedWageBase > 0) {
+                        $dailyAlphaRate = round($fixedWageBase / $workingDaysDivisor, 2);
+                        $alphaDeduction = min(
+                            round($fixedWageBase, 2),
+                            round($dailyAlphaRate * $attendanceSummary['alpha_days'], 2)
+                        );
+                        if ($alphaDeduction > 0) {
+                            $cashDeductions += $alphaDeduction;
+                            $itemsToInsert[] = [
+                                'salary_component_id' => null,
+                                'item_code' => 'DED_ALPHA',
+                                'item_name' => "Potongan Alpha / Mangkir ({$attendanceSummary['alpha_days']} hari × 1/{$workingDaysDivisor})",
+                                'item_type' => 'deduction',
+                                'quantity' => (float) $attendanceSummary['alpha_days'],
+                                'rate_snapshot' => $dailyAlphaRate,
+                                'amount' => $alphaDeduction,
+                                'is_taxable' => false,
+                                'is_non_cash' => false,
+                                'is_employer_paid' => false,
+                                'source_table' => 'attendances',
+                                'source_id' => null,
+                            ];
+                        }
+                    }
+                } else {
+                    $attendanceSummary = $this->attendanceService->calculateAttendanceSummaryForPeriod(
+                        period: $empPeriod,
+                        startDate: $period->attendance_start_date->toDateString(),
+                        endDate: $period->attendance_end_date->toDateString(),
+                    );
                 }
 
                 // 6. Manual Payroll Adjustments (THR, Bonus, Correction, Penalty)
@@ -404,22 +461,15 @@ final class PayrollEngineService
                 }
 
                 $totalDeductions = round($cashDeductions + $pph21Deducted, 2);
-                $netTakeHomePay = round($cashEarnings - $totalDeductions, 2);
-
-                $attendedDays = Attendance::query()
-                    ->where('employment_period_id', $empPeriod->id)
-                    ->whereBetween('work_date', [
-                        $period->attendance_start_date->toDateString(),
-                        $period->attendance_end_date->toDateString(),
-                    ])
-                    ->whereNotNull('clock_in_at')
-                    ->count();
+                $netTakeHomePay = max(0.0, round($cashEarnings - $totalDeductions, 2));
 
                 $payslip = Payslip::query()->create([
                     'payroll_run_id' => $run->id,
                     'employment_period_id' => $empPeriod->id,
-                    'working_days_count' => 22,
-                    'attended_days_count' => $attendedDays,
+                    'working_days_count' => $attendanceSummary['scheduled_working_days'] > 0
+                        ? $attendanceSummary['scheduled_working_days']
+                        : $workingDaysDivisor,
+                    'attended_days_count' => $attendanceSummary['attended_days'],
                     'tax_method_snapshot' => $taxMethod,
                     'ptkp_code_snapshot' => $ptkpValue->code,
                     'gross_earnings' => round($cashEarnings, 2),

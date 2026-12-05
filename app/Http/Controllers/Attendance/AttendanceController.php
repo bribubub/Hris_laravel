@@ -13,6 +13,7 @@ use App\Models\EmployeeShift;
 use App\Models\EmploymentPeriod;
 use App\Models\Holiday;
 use App\Models\LookupValue;
+use App\Models\OfficeLocation;
 use App\Models\Shift;
 use App\Models\ShiftRoster;
 use App\Models\WfhRequest;
@@ -43,6 +44,9 @@ class AttendanceController extends Controller
         $canManage = $user->hasPermission('attendance.manage');
         $canViewAll = $user->hasPermission('attendance.view');
         $dateFilter = (string) $request->query('date', now('Asia/Jakarta')->toDateString());
+
+        // Automatically flag overdue sessions missing clock-out & notify employees
+        $this->attendanceService->flagMissingClockOuts();
 
         // Resolve active periods visible to user
         $activeAssignments = DB::table('v_current_assignments')
@@ -129,21 +133,75 @@ class AttendanceController extends Controller
         });
 
         $openAttendances = Attendance::query()
-            ->with(['employmentPeriod.employee:id,full_name', 'shift:id,code,name'])
+            ->with([
+                'employmentPeriod.employee:id,full_name',
+                'employmentPeriod.activeAssignment.branch:id,time_zone',
+                'shift:id,code,name',
+            ])
             ->whereNotNull('clock_in_at')
             ->whereNull('clock_out_at')
             ->when(! $canManage && $myActivePeriodId, fn ($q) => $q->where('employment_period_id', $myActivePeriodId))
             ->when(! $canManage && ! $myActivePeriodId, fn ($q) => $q->whereRaw('1 = 0'))
             ->orderByDesc('clock_in_at')
             ->get()
-            ->map(fn (Attendance $a) => [
-                'id' => $a->id,
-                'employment_period_id' => $a->employment_period_id,
-                'employee_name' => $a->employmentPeriod?->employee?->full_name,
-                'employee_number' => $a->employmentPeriod?->employee_number,
-                'work_date' => $a->work_date?->toDateString(),
-                'shift_name' => $a->shift?->name,
-                'clock_in_utc' => $a->clock_in_at?->toIso8601String(),
+            ->map(function (Attendance $a) {
+                $tz = $a->employmentPeriod?->activeAssignment?->branch?->time_zone ?? 'Asia/Jakarta';
+
+                return [
+                    'id' => $a->id,
+                    'employment_period_id' => $a->employment_period_id,
+                    'employee_name' => $a->employmentPeriod?->employee?->full_name,
+                    'employee_number' => $a->employmentPeriod?->employee_number,
+                    'work_date' => $a->work_date?->toDateString(),
+                    'shift_name' => $a->shift?->name,
+                    'clock_in_local' => $a->clock_in_at?->copy()->setTimezone($tz)->format('H:i:s'),
+                    'clock_in_utc' => $a->clock_in_at?->toIso8601String(),
+                ];
+            });
+
+        $todayJakarta = now('Asia/Jakarta')->toDateString();
+        $todayStatuses = Attendance::query()
+            ->with([
+                'employmentPeriod.activeAssignment.branch:id,time_zone',
+                'attendanceType:id,code,label_id',
+            ])
+            ->whereDate('work_date', $todayJakarta)
+            ->when(! $canViewAll && $myActivePeriodId, fn ($q) => $q->where('employment_period_id', $myActivePeriodId))
+            ->when(! $canViewAll && ! $myActivePeriodId, fn ($q) => $q->whereRaw('1 = 0'))
+            ->orderByDesc('clock_in_at')
+            ->get()
+            ->unique('employment_period_id')
+            ->mapWithKeys(function (Attendance $a) {
+                $tz = $a->employmentPeriod?->activeAssignment?->branch?->time_zone ?? 'Asia/Jakarta';
+
+                return [
+                    $a->employment_period_id => [
+                        'attendance_id' => $a->id,
+                        'status' => $a->clock_out_at ? 'clocked_out' : 'clocked_in',
+                        'clock_in_local' => $a->clock_in_at?->copy()->setTimezone($tz)->format('H:i:s'),
+                        'clock_out_local' => $a->clock_out_at?->copy()->setTimezone($tz)->format('H:i:s'),
+                        'attendance_type_label' => $a->attendanceType?->label_id,
+                        'is_offsite_in' => (bool) $a->is_offsite_in,
+                        'approval_status' => $a->approval_status,
+                    ],
+                ];
+            });
+
+        $officeLocations = OfficeLocation::query()
+            ->with('branch:id,name')
+            ->where('is_active', true)
+            ->orderBy('branch_id')
+            ->orderBy('name')
+            ->get()
+            ->map(fn (OfficeLocation $o) => [
+                'id' => $o->id,
+                'branch_id' => $o->branch_id,
+                'branch_name' => $o->branch?->name,
+                'name' => $o->name,
+                'address' => $o->address,
+                'latitude' => (float) $o->latitude,
+                'longitude' => (float) $o->longitude,
+                'radius_meters' => (int) $o->radius_meters,
             ]);
 
         return Inertia::render('Attendance/Index', [
@@ -153,6 +211,8 @@ class AttendanceController extends Controller
             'filters' => ['date' => $dateFilter],
             'attendances' => $attendances,
             'openAttendances' => $openAttendances,
+            'todayStatuses' => $todayStatuses,
+            'officeLocations' => $officeLocations,
             'activeEmployees' => $activeAssignments->map(fn ($row) => [
                 'employment_period_id' => $row->employment_period_id,
                 'company_id' => $row->company_id,
@@ -431,7 +491,7 @@ class AttendanceController extends Controller
             $attendance->work_date->toDateString()
         );
 
-        DB::transaction(function () use ($attendance, $utcNow, $validated, $gpsMatch, $selfieOutId, $isOffsiteOut, $metrics, $attTypeCode, $isAuthorizedRemote): void {
+        DB::transaction(function () use ($attendance, $utcNow, $validated, $gpsMatch, $selfieOutId, $isOffsiteOut, $metrics, $attTypeCode, $isAuthorizedRemote, $user): void {
             $attendance->fill([
                 'clock_out_at' => $utcNow,
                 'clock_out_lat' => round((float) $validated['latitude'], 7),
@@ -448,6 +508,7 @@ class AttendanceController extends Controller
             }
             $attendance->save();
 
+            $this->attendanceService->resolveMissingClockOutFlags($attendance, $user->id, 'Clock-out dilengkapi');
             $this->attendanceService->syncAnomalyFlags($attendance, $attTypeCode, $isAuthorizedRemote);
         });
 
@@ -526,6 +587,14 @@ class AttendanceController extends Controller
                 'approved_at' => now(),
             ]);
             $attendance->save();
+
+            if ($newOutUtc !== null) {
+                $this->attendanceService->resolveMissingClockOutFlags(
+                    $attendance,
+                    $request->user()->id,
+                    'Dilengkapi melalui koreksi jam HR: '.trim($validated['reason'])
+                );
+            }
         });
 
         $this->securityLogger->logAudit(
@@ -539,6 +608,136 @@ class AttendanceController extends Controller
         );
 
         return back()->with('success', 'Penyesuaian jam absensi berhasil dicatat.');
+    }
+
+    /**
+     * Manual past-date attendance entry by HR (`permission:attendance.manage`)
+     * for employees who missed clock-in completely, logged to attendance_adjustments & audit_logs.
+     */
+    public function storeManual(Request $request): RedirectResponse
+    {
+        $user = $request->user();
+
+        $validated = $request->validate([
+            'employment_period_id' => ['required', 'integer', 'exists:employment_periods,id'],
+            'work_date' => ['required', 'date', 'before_or_equal:today'],
+            'attendance_type_id' => [
+                'required',
+                'integer',
+                Rule::exists('lookup_values', 'id')
+                    ->where('category', 'attendance_type')
+                    ->where('is_active', true),
+            ],
+            'clock_in_time' => ['required', 'date_format:H:i'],
+            'clock_out_time' => ['nullable', 'date_format:H:i'],
+            'reason' => ['required', 'string', 'max:1000'],
+        ]);
+
+        $period = EmploymentPeriod::query()
+            ->with(['activeAssignment.branch'])
+            ->findOrFail((int) $validated['employment_period_id']);
+
+        $workDate = Carbon::parse($validated['work_date'])->toDateString();
+        $tz = $period->activeAssignment?->branch?->time_zone ?: 'Asia/Jakarta';
+
+        $schedule = $this->attendanceService->resolveScheduleForDate($period, $workDate);
+        $shift = $schedule['shift'];
+        if ($shift === null) {
+            throw ValidationException::withMessages([
+                'work_date' => 'Tidak ditemukan shift aktif untuk tanggal tersebut (pastikan bukan Day Off roster).',
+            ]);
+        }
+
+        $existing = Attendance::query()
+            ->where('employment_period_id', $period->id)
+            ->whereDate('work_date', $workDate)
+            ->where('shift_id', $shift->id)
+            ->first();
+
+        if ($existing !== null) {
+            throw ValidationException::withMessages([
+                'work_date' => "Absensi untuk {$workDate} ({$shift->code}) sudah ada. Gunakan tombol Koreksi / Adjust Jam pada baris tersebut.",
+            ]);
+        }
+
+        $inLocal = Carbon::parse("{$workDate} {$validated['clock_in_time']}:00", $tz);
+        $inUtc = $inLocal->copy()->setTimezone('UTC');
+        $outUtc = null;
+
+        if (! empty($validated['clock_out_time'])) {
+            $outLocal = Carbon::parse("{$workDate} {$validated['clock_out_time']}:00", $tz);
+            if ($shift->is_overnight && $outLocal->lt($inLocal)) {
+                $outLocal->addDay();
+            }
+            if ($outLocal->lt($inLocal)) {
+                throw ValidationException::withMessages([
+                    'clock_out_time' => 'Jam pulang tidak boleh lebih awal dari jam masuk.',
+                ]);
+            }
+            $outUtc = $outLocal->setTimezone('UTC');
+        }
+
+        $metrics = $this->attendanceService->calculateMetrics(
+            shift: $shift,
+            workDate: $workDate,
+            branchTimeZone: $tz,
+            clockInUtc: $inUtc,
+            clockOutUtc: $outUtc,
+        );
+
+        $reason = trim($validated['reason']);
+
+        $attendance = DB::transaction(function () use (
+            $period, $workDate, $shift, $validated, $inUtc, $outUtc, $metrics, $user, $reason
+        ): Attendance {
+            $row = Attendance::query()->create([
+                'employment_period_id' => $period->id,
+                'work_date' => $workDate,
+                'shift_id' => $shift->id,
+                'attendance_type_id' => (int) $validated['attendance_type_id'],
+                'clock_in_at' => $inUtc,
+                'clock_out_at' => $outUtc,
+                'is_offsite_in' => false,
+                'is_offsite_out' => false,
+                'late_minutes' => $metrics['late_minutes'],
+                'early_out_minutes' => $metrics['early_out_minutes'],
+                'worked_minutes' => $metrics['worked_minutes'],
+                'approval_status' => Attendance::STATUS_APPROVED,
+                'approved_by' => $user->id,
+                'approved_at' => now(),
+                'notes' => "Input Manual HR: {$reason}",
+            ]);
+
+            AttendanceAdjustment::query()->create([
+                'attendance_id' => $row->id,
+                'old_clock_in_at' => null,
+                'new_clock_in_at' => $inUtc,
+                'old_clock_out_at' => null,
+                'new_clock_out_at' => $outUtc,
+                'reason' => "Input Manual HR: {$reason}",
+                'adjusted_by' => $user->id,
+                'created_at' => now(),
+            ]);
+
+            return $row;
+        });
+
+        $this->securityLogger->logAudit(
+            actorUserId: $user->id,
+            action: 'attendance_manual_entry',
+            entityTable: 'attendances',
+            entityId: $attendance->id,
+            newValues: [
+                'employment_period_id' => $period->id,
+                'work_date' => $workDate,
+                'worked_minutes' => $metrics['worked_minutes'],
+                'reason' => $reason,
+            ],
+            companyId: $period->company_id,
+            request: $request,
+        );
+
+        return back()->with('success', "Kehadiran manual tanggal {$workDate} berhasil dicatat ({$metrics['worked_minutes']} menit).");
     }
 
     public function approve(Request $request, Attendance $attendance): RedirectResponse

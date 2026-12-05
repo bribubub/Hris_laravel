@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Requests;
 
 use App\Http\Controllers\Controller;
 use App\Models\Approval;
+use App\Models\Attendance;
+use App\Models\AttendanceCorrectionRequest;
 use App\Models\BusinessTrip;
 use App\Models\BusinessTripRequest;
 use App\Models\EmploymentPeriod;
@@ -83,6 +85,7 @@ class RequestHubController extends Controller
                 'leaveRequest.leaveType:id,code,label_id',
                 'leaveRequest.days',
                 'overtimeRequest.shift:id,code,name',
+                'attendanceCorrectionRequest',
                 'wfhRequest',
                 'shiftChangeRequest.toShift:id,code,name',
                 'reimbursementRequest.reimbursementType:id,code,label_id,payout_method',
@@ -120,6 +123,13 @@ class RequestHubController extends Controller
                     'work_date' => $r->overtimeRequest->work_date->toDateString(),
                     'planned_minutes' => $r->overtimeRequest->planned_minutes,
                     'reason' => $r->overtimeRequest->reason,
+                ] : null,
+                'ATTENDANCE_CORRECTION' => $r->attendanceCorrectionRequest ? [
+                    'work_date' => $r->attendanceCorrectionRequest->work_date->toDateString(),
+                    'attendance_id' => $r->attendanceCorrectionRequest->attendance_id,
+                    'requested_clock_in' => $r->attendanceCorrectionRequest->requested_clock_in_at?->copy()->setTimezone('Asia/Jakarta')->format('H:i'),
+                    'requested_clock_out' => $r->attendanceCorrectionRequest->requested_clock_out_at?->copy()->setTimezone('Asia/Jakarta')->format('H:i'),
+                    'reason' => $r->attendanceCorrectionRequest->reason,
                 ] : null,
                 'WFH' => $r->wfhRequest ? [
                     'dates' => $r->wfhRequest->start_date->toDateString().' → '.$r->wfhRequest->end_date->toDateString(),
@@ -286,7 +296,142 @@ class RequestHubController extends Controller
                     'status' => $bt->status,
                 ]),
             'shifts' => Shift::query()->where('is_active', true)->orderBy('code')->get(['id', 'company_id', 'code', 'name']),
+            'missingClockOuts' => Attendance::query()
+                ->with(['employmentPeriod.employee:id,full_name', 'employmentPeriod.activeAssignment.branch:id,time_zone', 'shift:id,code,name'])
+                ->whereNotNull('clock_in_at')
+                ->whereNull('clock_out_at')
+                ->when(! $canSeeAll && $myActivePeriodId, fn ($q) => $q->where('employment_period_id', $myActivePeriodId))
+                ->when(! $canSeeAll && ! $myActivePeriodId, fn ($q) => $q->whereRaw('1 = 0'))
+                ->orderByDesc('work_date')
+                ->limit(30)
+                ->get()
+                ->map(function (Attendance $a) {
+                    $tz = $a->employmentPeriod?->activeAssignment?->branch?->time_zone ?: 'Asia/Jakarta';
+
+                    return [
+                        'id' => $a->id,
+                        'employment_period_id' => $a->employment_period_id,
+                        'employee_name' => $a->employmentPeriod?->employee?->full_name,
+                        'employee_number' => $a->employmentPeriod?->employee_number,
+                        'work_date' => $a->work_date?->toDateString(),
+                        'shift_code' => $a->shift?->code,
+                        'clock_in_local' => $a->clock_in_at?->copy()->setTimezone($tz)->format('H:i'),
+                    ];
+                }),
         ]);
+    }
+
+    public function storeAttendanceCorrection(Request $request): RedirectResponse
+    {
+        $user = $request->user();
+        $canManage = $user->hasPermission('attendance.manage') || $user->hasPermission('request.approve');
+
+        $validated = $request->validate([
+            'employment_period_id' => ['nullable', 'integer', 'exists:employment_periods,id'],
+            'work_date' => ['required', 'date', 'before_or_equal:today'],
+            'correction_mode' => ['required', Rule::in(['missing_in', 'missing_out', 'both'])],
+            'requested_clock_in_time' => ['nullable', 'date_format:H:i'],
+            'requested_clock_out_time' => ['nullable', 'date_format:H:i'],
+            'reason' => ['required', 'string', 'max:1000'],
+        ]);
+
+        $mode = $validated['correction_mode'];
+        if (in_array($mode, ['missing_in', 'both'], true) && empty($validated['requested_clock_in_time'])) {
+            throw ValidationException::withMessages([
+                'requested_clock_in_time' => 'Jam masuk wajib diisi untuk koreksi lupa clock-in.',
+            ]);
+        }
+        if (in_array($mode, ['missing_out', 'both'], true) && empty($validated['requested_clock_out_time'])) {
+            throw ValidationException::withMessages([
+                'requested_clock_out_time' => 'Jam pulang wajib diisi untuk koreksi lupa clock-out.',
+            ]);
+        }
+
+        $period = $this->resolveTargetPeriod($user, $canManage, $validated['employment_period_id'] ?? null);
+        $period->load('activeAssignment.branch');
+        $tz = $period->activeAssignment?->branch?->time_zone ?: 'Asia/Jakarta';
+        $workDate = Carbon::parse($validated['work_date'])->toDateString();
+
+        $existingAtt = Attendance::query()
+            ->with('shift')
+            ->where('employment_period_id', $period->id)
+            ->whereDate('work_date', $workDate)
+            ->first();
+
+        if ($mode === 'missing_out' && $existingAtt === null) {
+            throw ValidationException::withMessages([
+                'work_date' => "Belum ada catatan clock-in pada tanggal {$workDate}. Pilih jenis \"Lupa Clock In & Clock Out\".",
+            ]);
+        }
+
+        $schedule = $existingAtt?->shift
+            ? ['shift' => $existingAtt->shift]
+            : $this->attendanceService->resolveScheduleForDate($period, $workDate);
+
+        if ($schedule['shift'] === null) {
+            throw ValidationException::withMessages([
+                'work_date' => "Tidak ditemukan shift aktif untuk tanggal {$workDate}.",
+            ]);
+        }
+
+        $reqInLocal = ! empty($validated['requested_clock_in_time'])
+            ? Carbon::parse("{$workDate} {$validated['requested_clock_in_time']}:00", $tz)
+            : $existingAtt?->clock_in_at?->copy()->setTimezone($tz);
+
+        $reqOutLocal = null;
+        if (! empty($validated['requested_clock_out_time'])) {
+            $reqOutLocal = Carbon::parse("{$workDate} {$validated['requested_clock_out_time']}:00", $tz);
+            if ($reqInLocal !== null && $schedule['shift']->is_overnight && $reqOutLocal->lt($reqInLocal)) {
+                $reqOutLocal->addDay();
+            }
+            if ($reqInLocal !== null && $reqOutLocal->lt($reqInLocal)) {
+                throw ValidationException::withMessages([
+                    'requested_clock_out_time' => 'Jam pulang tidak boleh lebih awal dari jam masuk.',
+                ]);
+            }
+        }
+
+        $reqInUtc = ! empty($validated['requested_clock_in_time'])
+            ? $reqInLocal?->copy()->setTimezone('UTC')
+            : null;
+        $reqOutUtc = $reqOutLocal?->copy()->setTimezone('UTC');
+
+        $hrReq = DB::transaction(function () use ($period, $user, $existingAtt, $workDate, $reqInUtc, $reqOutUtc, $validated): HrRequest {
+            $parent = $this->workflow->createParentAndApprovals(
+                $period,
+                'ATTENDANCE_CORRECTION',
+                $user,
+                trim($validated['reason'])
+            );
+
+            AttendanceCorrectionRequest::query()->create([
+                'request_id' => $parent->id,
+                'request_type_code' => 'ATTENDANCE_CORRECTION',
+                'attendance_id' => $existingAtt?->id,
+                'work_date' => $workDate,
+                'requested_clock_in_at' => $reqInUtc,
+                'requested_clock_out_at' => $reqOutUtc,
+                'reason' => trim($validated['reason']),
+            ]);
+
+            return $parent;
+        });
+
+        $this->securityLogger->logAudit(
+            $user->id,
+            'submit_attendance_correction',
+            'requests',
+            $hrReq->id,
+            newValues: [
+                'request_number' => $hrReq->request_number,
+                'work_date' => $workDate,
+                'mode' => $mode,
+            ],
+            companyId: $period->company_id,
+            request: $request
+        );
+
+        return back()->with('success', "Pengajuan koreksi absensi #{$hrReq->request_number} untuk tanggal {$workDate} berhasil dikirim.");
     }
 
     public function storeLeave(Request $request): RedirectResponse

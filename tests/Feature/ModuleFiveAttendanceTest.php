@@ -151,6 +151,8 @@ class ModuleFiveAttendanceTest extends TestCase
                 ->has('shifts')
                 ->has('workSystems')
                 ->has('holidays')
+                ->has('officeLocations')
+                ->has('todayStatuses')
             );
 
         // Clock-in inside SCBD Tower A geofence (-6.2250138, 106.8095679, radius 150m)

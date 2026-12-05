@@ -10,6 +10,7 @@ use App\Models\BusinessTrip;
 use App\Models\EmploymentPeriod;
 use App\Models\HrRequest;
 use App\Models\LookupValue;
+use App\Models\Notification;
 use App\Models\OvertimeRecord;
 use App\Models\PerDiemRate;
 use App\Models\ShiftRoster;
@@ -277,48 +278,130 @@ final class WorkflowService
 
             'ATTENDANCE_CORRECTION' => (function () use ($req, $period, $actor): void {
                 $corr = $req->attendanceCorrectionRequest;
-                if (! $corr || ! $corr->attendance_id) {
+                if (! $corr) {
                     return;
                 }
-                $att = Attendance::query()->with('shift')->find($corr->attendance_id);
-                if (! $att) {
-                    return;
-                }
+
+                $workDate = $corr->work_date->toDateString();
                 $tz = $period->activeAssignment?->branch?->time_zone ?: 'Asia/Jakarta';
-                $newIn = $corr->requested_clock_in_at ?? $att->clock_in_at;
-                $newOut = $corr->requested_clock_out_at ?? $att->clock_out_at;
+
+                $att = $corr->attendance_id
+                    ? Attendance::query()->with('shift')->find($corr->attendance_id)
+                    : Attendance::query()
+                        ->with('shift')
+                        ->where('employment_period_id', $period->id)
+                        ->whereDate('work_date', $workDate)
+                        ->first();
+
+                $oldIn = $att?->clock_in_at;
+                $oldOut = $att?->clock_out_at;
+                $newIn = $corr->requested_clock_in_at ?? $oldIn;
+                $newOut = $corr->requested_clock_out_at ?? $oldOut;
+
+                if ($att === null) {
+                    $schedule = $this->attendanceService->resolveScheduleForDate($period, $workDate);
+                    $shift = $schedule['shift'];
+                    if (! $shift) {
+                        throw ValidationException::withMessages([
+                            'decision' => "Tidak ditemukan shift aktif untuk tanggal {$workDate}.",
+                        ]);
+                    }
+
+                    $officeTypeId = LookupValue::query()
+                        ->where('category', 'attendance_type')
+                        ->where('code', 'OFFICE')
+                        ->value('id')
+                        ?? LookupValue::query()
+                            ->where('category', 'attendance_type')
+                            ->where('is_active', true)
+                            ->orderBy('sort_order')
+                            ->value('id');
+
+                    $metrics = $this->attendanceService->calculateMetrics(
+                        shift: $shift,
+                        workDate: $workDate,
+                        branchTimeZone: $tz,
+                        clockInUtc: $newIn,
+                        clockOutUtc: $newOut,
+                    );
+
+                    $att = Attendance::query()->create([
+                        'employment_period_id' => $period->id,
+                        'work_date' => $workDate,
+                        'shift_id' => $shift->id,
+                        'attendance_type_id' => $officeTypeId,
+                        'clock_in_at' => $newIn,
+                        'clock_out_at' => $newOut,
+                        'is_offsite_in' => false,
+                        'is_offsite_out' => false,
+                        'late_minutes' => $metrics['late_minutes'],
+                        'early_out_minutes' => $metrics['early_out_minutes'],
+                        'worked_minutes' => $metrics['worked_minutes'],
+                        'approval_status' => Attendance::STATUS_APPROVED,
+                        'approved_by' => $actor->id,
+                        'approved_at' => now(),
+                        'notes' => "Koreksi Absensi #{$req->request_number}: {$corr->reason}",
+                    ]);
+
+                    $corr->attendance_id = $att->id;
+                    $corr->save();
+                } else {
+                    $metrics = $this->attendanceService->calculateMetrics(
+                        shift: $att->shift,
+                        workDate: $att->work_date->toDateString(),
+                        branchTimeZone: $tz,
+                        clockInUtc: $newIn,
+                        clockOutUtc: $newOut,
+                    );
+
+                    $att->fill([
+                        'clock_in_at' => $newIn,
+                        'clock_out_at' => $newOut,
+                        'late_minutes' => $metrics['late_minutes'],
+                        'early_out_minutes' => $metrics['early_out_minutes'],
+                        'worked_minutes' => $metrics['worked_minutes'],
+                        'approval_status' => Attendance::STATUS_APPROVED,
+                        'approved_by' => $actor->id,
+                        'approved_at' => now(),
+                    ]);
+                    $att->save();
+                }
 
                 AttendanceAdjustment::query()->create([
                     'attendance_id' => $att->id,
                     'correction_request_id' => $corr->request_id,
-                    'old_clock_in_at' => $att->clock_in_at,
+                    'old_clock_in_at' => $oldIn,
                     'new_clock_in_at' => $newIn,
-                    'old_clock_out_at' => $att->clock_out_at,
+                    'old_clock_out_at' => $oldOut,
                     'new_clock_out_at' => $newOut,
                     'reason' => $corr->reason,
                     'adjusted_by' => $actor->id,
                     'created_at' => now(),
                 ]);
 
-                $metrics = $this->attendanceService->calculateMetrics(
-                    shift: $att->shift,
-                    workDate: $att->work_date->toDateString(),
-                    branchTimeZone: $tz,
-                    clockInUtc: $newIn,
-                    clockOutUtc: $newOut,
-                );
+                if ($newOut !== null) {
+                    $this->attendanceService->resolveMissingClockOutFlags(
+                        $att,
+                        $actor->id,
+                        "Disetujui melalui Koreksi Absensi #{$req->request_number}"
+                    );
+                }
 
-                $att->fill([
-                    'clock_in_at' => $newIn,
-                    'clock_out_at' => $newOut,
-                    'late_minutes' => $metrics['late_minutes'],
-                    'early_out_minutes' => $metrics['early_out_minutes'],
-                    'worked_minutes' => $metrics['worked_minutes'],
-                    'approval_status' => Attendance::STATUS_APPROVED,
-                    'approved_by' => $actor->id,
-                    'approved_at' => now(),
-                ]);
-                $att->save();
+                $empUser = User::query()
+                    ->where('employee_id', $period->employee_id)
+                    ->where('status', User::STATUS_ACTIVE)
+                    ->first();
+                if ($empUser) {
+                    Notification::query()->create([
+                        'user_id' => $empUser->id,
+                        'channel' => 'in_app',
+                        'category' => 'attendance_correction_approved',
+                        'title' => "Koreksi Absensi Disetujui ({$workDate})",
+                        'body' => "Pengajuan #{$req->request_number} telah disetujui dan catatan absensi tanggal {$workDate} telah diperbarui.",
+                        'action_url' => '/attendance',
+                        'created_at' => now(),
+                    ]);
+                }
             })(),
 
             'BUSINESS_TRIP' => (function () use ($req, $period): void {

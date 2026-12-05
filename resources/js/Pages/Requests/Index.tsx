@@ -121,14 +121,31 @@ interface RequestsProps {
         status: string;
     }[];
     shifts: { id: number; company_id: number; code: string; name: string }[];
+    missingClockOuts: {
+        id: number;
+        employment_period_id: number;
+        employee_name: string | null;
+        employee_number: string | null;
+        work_date: string | null;
+        shift_code: string | null;
+        clock_in_local: string | null;
+    }[];
 }
 
-type HubTab = 'inbox' | 'leave' | 'overtime' | 'reimbursement' | 'others';
+type HubTab = 'inbox' | 'correction' | 'leave' | 'overtime' | 'reimbursement' | 'others';
 
-const REQUEST_TABS: readonly HubTab[] = ['inbox', 'leave', 'overtime', 'reimbursement', 'others'];
+const REQUEST_TABS: readonly HubTab[] = [
+    'inbox',
+    'correction',
+    'leave',
+    'overtime',
+    'reimbursement',
+    'others',
+];
 
 const REQUEST_TAB_LABELS: Record<HubTab, string> = {
     inbox: 'Inbox Pengajuan',
+    correction: 'Koreksi Absensi (Lupa Absen)',
     leave: 'Cuti & Cuti Jam (FIFO)',
     overtime: 'Lembur PP 35/2021',
     reimbursement: 'Reimbursement',
@@ -158,6 +175,7 @@ export default function RequestsIndex({
     reimbursementBalances,
     businessTrips,
     shifts,
+    missingClockOuts,
 }: RequestsProps) {
     const page = usePage();
     const tab = getTabFromUrl<HubTab>(page.url, REQUEST_TABS, 'inbox');
@@ -168,6 +186,15 @@ export default function RequestsIndex({
           ? String(activeEmployees[0].employment_period_id)
           : '';
     const today = new Date().toISOString().slice(0, 10);
+
+    const correctionForm = useForm({
+        employment_period_id: defaultPeriodId,
+        work_date: today,
+        correction_mode: 'both' as 'missing_in' | 'missing_out' | 'both',
+        requested_clock_in_time: '08:00',
+        requested_clock_out_time: '17:00',
+        reason: '',
+    });
 
     const leaveForm = useForm({
         employment_period_id: defaultPeriodId,
@@ -287,6 +314,7 @@ export default function RequestsIndex({
                                 className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
                             >
                                 <option value="ALL">Semua Tipe</option>
+                                <option value="ATTENDANCE_CORRECTION">Koreksi Absensi</option>
                                 <option value="LEAVE">Cuti / Cuti Jam</option>
                                 <option value="OVERTIME">Lembur</option>
                                 <option value="REIMBURSEMENT">Reimbursement</option>
@@ -366,6 +394,29 @@ export default function RequestsIndex({
                                                     · {r.summary.reason}
                                                 </p>
                                             )}
+                                            {r.request_type_code === 'ATTENDANCE_CORRECTION' &&
+                                                r.summary && (
+                                                    <p className="mt-1 text-slate-600">
+                                                        Tanggal {r.summary.work_date} ·{' '}
+                                                        {r.summary.requested_clock_in && (
+                                                            <span>
+                                                                Masuk:{' '}
+                                                                <strong>
+                                                                    {r.summary.requested_clock_in}
+                                                                </strong>{' '}
+                                                            </span>
+                                                        )}
+                                                        {r.summary.requested_clock_out && (
+                                                            <span>
+                                                                Pulang:{' '}
+                                                                <strong>
+                                                                    {r.summary.requested_clock_out}
+                                                                </strong>{' '}
+                                                            </span>
+                                                        )}
+                                                        · {r.summary.reason}
+                                                    </p>
+                                                )}
                                             {r.request_type_code === 'REIMBURSEMENT' &&
                                                 r.summary && (
                                                     <div className="mt-1 text-slate-600">
@@ -1321,6 +1372,314 @@ export default function RequestsIndex({
                             Kirim Perjalanan Dinas
                         </button>
                     </form>
+                </div>
+            )}
+
+            {/* TAB: ATTENDANCE CORRECTION (LUPA CLOCK IN / CLOCK OUT) */}
+            {tab === 'correction' && (
+                <div className="space-y-6">
+                    {missingClockOuts.length > 0 && (
+                        <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4 shadow-xs">
+                            <h2 className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-amber-900">
+                                <Clock className="h-4 w-4 text-amber-600" /> Sesi Belum Clock-Out
+                                Terdeteksi ({missingClockOuts.length})
+                            </h2>
+                            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                                {missingClockOuts.map((m) => (
+                                    <div
+                                        key={m.id}
+                                        className="flex items-center justify-between gap-2 rounded-xl border border-amber-200 bg-white p-3 text-xs"
+                                    >
+                                        <div className="min-w-0">
+                                            <p className="truncate font-semibold text-slate-900">
+                                                {m.employee_name} ({m.employee_number})
+                                            </p>
+                                            <p className="text-[11px] text-slate-500">
+                                                {m.work_date} · {m.shift_code} · Masuk{' '}
+                                                {m.clock_in_local ?? '—'}
+                                            </p>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                correctionForm.setData({
+                                                    employment_period_id: String(
+                                                        m.employment_period_id
+                                                    ),
+                                                    work_date: m.work_date ?? today,
+                                                    correction_mode: 'missing_out',
+                                                    requested_clock_in_time:
+                                                        m.clock_in_local ?? '08:00',
+                                                    requested_clock_out_time: '17:00',
+                                                    reason: 'Lupa melakukan clock-out saat pulang kerja.',
+                                                });
+                                            }}
+                                            className="shrink-0 rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-700"
+                                        >
+                                            Lengkapi Pulang
+                                        </button>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
+                    <form
+                        onSubmit={(e: FormEvent) => {
+                            e.preventDefault();
+                            correctionForm.post('/requests/attendance-correction', {
+                                preserveScroll: true,
+                                onSuccess: () => correctionForm.reset('reason'),
+                            });
+                        }}
+                        className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs"
+                    >
+                        <h2 className="mb-1 text-sm font-semibold text-slate-900">
+                            Ajukan Koreksi Absensi (Lupa Clock-In / Lupa Clock-Out)
+                        </h2>
+                        <p className="mb-4 text-xs text-slate-500">
+                            Setelah disetujui atasan/HR, sistem otomatis membuat atau memperbarui
+                            catatan absensi, menyelesaikan flag MISSING_CLOCK_OUT, dan membebaskan
+                            tanggal tersebut dari potongan Alpha payroll.
+                        </p>
+
+                        <div className="grid gap-3 sm:grid-cols-3">
+                            {permissions.canApprove && (
+                                <div>
+                                    <label className="text-xs font-medium text-slate-600">
+                                        Karyawan
+                                    </label>
+                                    <select
+                                        required
+                                        value={correctionForm.data.employment_period_id}
+                                        onChange={(e) =>
+                                            correctionForm.setData(
+                                                'employment_period_id',
+                                                e.target.value
+                                            )
+                                        }
+                                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                                    >
+                                        <option value="">Pilih Karyawan...</option>
+                                        {activeEmployees.map((emp) => (
+                                            <option
+                                                key={emp.employment_period_id}
+                                                value={emp.employment_period_id}
+                                            >
+                                                {emp.employee_number} — {emp.full_name}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                            )}
+
+                            <div>
+                                <label className="text-xs font-medium text-slate-600">
+                                    Jenis Koreksi
+                                </label>
+                                <select
+                                    value={correctionForm.data.correction_mode}
+                                    onChange={(e) =>
+                                        correctionForm.setData(
+                                            'correction_mode',
+                                            e.target.value as 'missing_in' | 'missing_out' | 'both'
+                                        )
+                                    }
+                                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                                >
+                                    <option value="both">
+                                        Lupa Clock In & Clock Out (Tanggal Kosong)
+                                    </option>
+                                    <option value="missing_out">Lupa Clock Out Saja</option>
+                                    <option value="missing_in">Lupa Clock In Saja</option>
+                                </select>
+                            </div>
+
+                            <div>
+                                <label className="text-xs font-medium text-slate-600">
+                                    Tanggal Kerja
+                                </label>
+                                <input
+                                    type="date"
+                                    required
+                                    max={today}
+                                    value={correctionForm.data.work_date}
+                                    onChange={(e) =>
+                                        correctionForm.setData('work_date', e.target.value)
+                                    }
+                                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                                />
+                            </div>
+
+                            {(correctionForm.data.correction_mode === 'missing_in' ||
+                                correctionForm.data.correction_mode === 'both') && (
+                                <div>
+                                    <label className="text-xs font-medium text-slate-600">
+                                        Jam Masuk Aktual
+                                    </label>
+                                    <input
+                                        type="time"
+                                        required
+                                        value={correctionForm.data.requested_clock_in_time}
+                                        onChange={(e) =>
+                                            correctionForm.setData(
+                                                'requested_clock_in_time',
+                                                e.target.value
+                                            )
+                                        }
+                                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                                    />
+                                </div>
+                            )}
+
+                            {(correctionForm.data.correction_mode === 'missing_out' ||
+                                correctionForm.data.correction_mode === 'both') && (
+                                <div>
+                                    <label className="text-xs font-medium text-slate-600">
+                                        Jam Pulang Aktual
+                                    </label>
+                                    <input
+                                        type="time"
+                                        required
+                                        value={correctionForm.data.requested_clock_out_time}
+                                        onChange={(e) =>
+                                            correctionForm.setData(
+                                                'requested_clock_out_time',
+                                                e.target.value
+                                            )
+                                        }
+                                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                                    />
+                                </div>
+                            )}
+
+                            <div className="sm:col-span-3">
+                                <label className="text-xs font-medium text-slate-600">
+                                    Alasan Koreksi (Wajib)
+                                </label>
+                                <input
+                                    type="text"
+                                    required
+                                    placeholder="Contoh: Lupa melakukan clock-in saat tiba di kantor / HP habis baterai saat pulang..."
+                                    value={correctionForm.data.reason}
+                                    onChange={(e) =>
+                                        correctionForm.setData('reason', e.target.value)
+                                    }
+                                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                                />
+                            </div>
+                        </div>
+
+                        {(correctionForm.errors.work_date ||
+                            correctionForm.errors.requested_clock_in_time ||
+                            correctionForm.errors.requested_clock_out_time ||
+                            correctionForm.errors.reason) && (
+                            <p className="mt-2.5 text-xs font-medium text-rose-600">
+                                {correctionForm.errors.work_date ??
+                                    correctionForm.errors.requested_clock_in_time ??
+                                    correctionForm.errors.requested_clock_out_time ??
+                                    correctionForm.errors.reason}
+                            </p>
+                        )}
+
+                        <div className="mt-4">
+                            <button
+                                type="submit"
+                                disabled={correctionForm.processing}
+                                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+                            >
+                                {correctionForm.processing
+                                    ? 'Mengirim...'
+                                    : 'Kirim Pengajuan Koreksi Absensi'}
+                            </button>
+                        </div>
+                    </form>
+
+                    {/* Riwayat Pengajuan Koreksi Absensi */}
+                    <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+                        <h3 className="mb-3 text-sm font-semibold text-slate-900">
+                            Riwayat Pengajuan Koreksi Absensi
+                        </h3>
+                        {requests.filter((r) => r.request_type_code === 'ATTENDANCE_CORRECTION')
+                            .length === 0 ? (
+                            <p className="py-6 text-center text-xs text-slate-500">
+                                Belum ada pengajuan koreksi absensi.
+                            </p>
+                        ) : (
+                            <div className="space-y-2.5">
+                                {requests
+                                    .filter((r) => r.request_type_code === 'ATTENDANCE_CORRECTION')
+                                    .map((r) => (
+                                        <div
+                                            key={r.public_id}
+                                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3 text-xs"
+                                        >
+                                            <div>
+                                                <div className="flex items-center gap-2">
+                                                    <span className="font-mono font-semibold text-slate-900">
+                                                        {r.request_number}
+                                                    </span>
+                                                    {r.status_code && (
+                                                        <span
+                                                            className={`rounded px-2 py-0.5 text-[10px] font-medium ring-1 ring-inset ${
+                                                                statusBadge[r.status_code] ??
+                                                                'bg-slate-100 text-slate-700'
+                                                            }`}
+                                                        >
+                                                            {r.status_label}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <p className="mt-0.5 text-slate-700">
+                                                    {r.employee_name} · Tanggal{' '}
+                                                    <strong>{r.summary?.work_date}</strong>
+                                                    {r.summary?.requested_clock_in
+                                                        ? ` · Masuk ${r.summary.requested_clock_in}`
+                                                        : ''}
+                                                    {r.summary?.requested_clock_out
+                                                        ? ` · Pulang ${r.summary.requested_clock_out}`
+                                                        : ''}
+                                                </p>
+                                                <p className="text-[11px] text-slate-500">
+                                                    {r.summary?.reason}
+                                                </p>
+                                            </div>
+                                            {permissions.canApprove &&
+                                                r.status_code === 'PENDING' && (
+                                                    <div className="flex gap-1.5">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() =>
+                                                                handleDecide(
+                                                                    r.public_id,
+                                                                    'approved'
+                                                                )
+                                                            }
+                                                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                                                        >
+                                                            <CheckCircle2 className="h-3.5 w-3.5" />
+                                                            Setujui
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() =>
+                                                                handleDecide(
+                                                                    r.public_id,
+                                                                    'rejected'
+                                                                )
+                                                            }
+                                                            className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-rose-700"
+                                                        >
+                                                            <XCircle className="h-3.5 w-3.5" />
+                                                            Tolak
+                                                        </button>
+                                                    </div>
+                                                )}
+                                        </div>
+                                    ))}
+                            </div>
+                        )}
+                    </div>
                 </div>
             )}
         </AppLayout>

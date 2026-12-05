@@ -139,6 +139,7 @@ export default function AppLayout({ title, subtitle, children }: AppLayoutProps)
             visible: perms.has('request.submit') || perms.has('request.approve'),
             children: [
                 { label: 'Inbox Pengajuan', href: '/requests?tab=inbox', tabKey: 'inbox', isDefault: true },
+                { label: 'Koreksi Absensi', href: '/requests?tab=correction', tabKey: 'correction' },
                 { label: 'Cuti & Cuti Jam (FIFO)', href: '/requests?tab=leave', tabKey: 'leave' },
                 { label: 'Lembur PP 35/2021', href: '/requests?tab=overtime', tabKey: 'overtime' },
                 { label: 'Reimbursement', href: '/requests?tab=reimbursement', tabKey: 'reimbursement' },

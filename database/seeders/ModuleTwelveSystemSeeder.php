@@ -95,6 +95,7 @@ class ModuleTwelveSystemSeeder extends Seeder
             [$company->id, 'attendance.default_geofence_radius_m', '150', 'integer', 'Radius GPS default lokasi kantor cabang (meter)'],
             [$company->id, 'offboarding.require_asset_clearance', 'true', 'boolean', 'Wajib pengembalian seluruh aset perusahaan sebelum finalisasi offboarding'],
             [$company->id, 'payroll.default_working_days_month', '21', 'integer', 'Pembagi hari kerja bulanan untuk prorata & uang penggantian cuti'],
+            [$company->id, 'payroll.alpha_deduction_enabled', 'true', 'boolean', 'Aktifkan potongan gaji otomatis untuk hari Alpha / mangkir (prorata 1/21 hari kerja)'],
         ];
 
         foreach ($settings as [$compId, $key, $val, $type, $desc]) {

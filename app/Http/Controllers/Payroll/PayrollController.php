@@ -18,6 +18,7 @@ use App\Models\PayrollRun;
 use App\Models\Payslip;
 use App\Models\Pph21Annual;
 use App\Models\SalaryComponent;
+use App\Models\Setting;
 use App\Models\TerRate;
 use App\Services\Payroll\PayrollEngineService;
 use App\Services\Payroll\Pph21CalculatorService;
@@ -244,6 +245,12 @@ class PayrollController extends Controller
             'complianceStats' => [
                 'terRatesCount' => TerRate::query()->count(),
                 'bpjsRatesCount' => BpjsRate::query()->count(),
+                'alphaDeductionEnabled' => ! in_array(
+                    strtolower(trim((string) (Setting::query()->where('setting_key', 'payroll.alpha_deduction_enabled')->value('setting_value') ?? 'true'))),
+                    ['0', 'false', 'no', 'off'],
+                    true
+                ),
+                'alphaWorkingDaysDivisor' => max(1, (int) (Setting::query()->where('setting_key', 'payroll.default_working_days_month')->value('setting_value') ?: 21)),
             ],
         ]);
     }
